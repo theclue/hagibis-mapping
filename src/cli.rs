@@ -85,6 +85,7 @@ pub fn run() -> Result<(), Error> {
     write!(stdout, "{}", crate::tui::HIDE)?;
     stdout.flush()?;
 
+    let mut loop_err: Option<Error> = None;
     while running() {
         // Resolve focused app and active mapping
         let focused = focus_query.focused_app();
@@ -106,8 +107,8 @@ pub fn run() -> Result<(), Error> {
         tui.knob_click = active_mapping.knob_click.as_ref().map(|e| e.label()).unwrap_or("?").to_string();
         tui.play_pause = active_mapping.play_pause.as_ref().map(|e| e.label()).unwrap_or("?").to_string();
 
-        match seize_backend.run_once(50)? {
-            Some(report) => {
+        match seize_backend.run_once(50) {
+            Ok(Some(report)) => {
                 tui.update(&report);
                 log_debug!("cli", "report: {:?}", report);
                 let app_id = focused.as_ref().map(|a| a.id.as_str());
@@ -116,19 +117,28 @@ pub fn run() -> Result<(), Error> {
                     log_warn!("cli", "dispatch error: {}", e);
                 }
             }
-            None => {}
+            Ok(None) => {}
+            Err(e) => { loop_err = Some(e); break; }
         }
-        write!(stdout, "{}", tui.render())?;
-        stdout.flush()?;
+        if let Err(e) = write!(stdout, "{}", tui.render()) {
+            loop_err = Some(Error::Io(e));
+            break;
+        }
+        if let Err(e) = stdout.flush() {
+            loop_err = Some(Error::Io(e));
+            break;
+        }
     }
 
-    // Restore cursor
-    write!(stdout, "{}\n", crate::tui::SHOW)?;
-    stdout.flush()?;
+    // Restore cursor — also on error paths so the terminal is never left
+    // with a hidden cursor.
+    let _ = write!(stdout, "{}\n", crate::tui::SHOW);
+    let _ = stdout.flush();
 
     seize_backend.release();
     log_info!("cli", "seize released");
     println!("Seize released.");
+    if let Some(e) = loop_err { return Err(e); }
     Ok(())
 }
 

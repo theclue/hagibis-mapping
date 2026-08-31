@@ -36,3 +36,59 @@ pub enum Report {
     /// Unsupported or unknown format.
     Unknown,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn keyboard_report_eq() {
+        let a = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x0F)] };
+        let b = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x0F)] };
+        let c = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x14)] };
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn consumer_report_eq() {
+        assert_eq!(
+            ConsumerReport { bits: ConsumerBits(0x01) },
+            ConsumerReport { bits: ConsumerBits(0x01) }
+        );
+        assert_ne!(
+            ConsumerReport { bits: ConsumerBits(0x01) },
+            ConsumerReport { bits: ConsumerBits(0x02) }
+        );
+    }
+
+    #[test]
+    fn media_keys_report_default_all_false() {
+        let mk = MediaKeysReport::default();
+        assert!(!mk.play);
+        assert!(!mk.fast_forward);
+        assert!(!mk.rewind);
+        assert!(!mk.next_track);
+        assert!(!mk.prev_track);
+    }
+
+    #[test]
+    fn media_keys_report_eq() {
+        let a = MediaKeysReport { play: true, ..Default::default() };
+        let b = MediaKeysReport { play: true, ..Default::default() };
+        let c = MediaKeysReport { play: false, ..Default::default() };
+        assert_eq!(a, b);
+        assert_ne!(a, c);
+    }
+
+    #[test]
+    fn report_variants_eq() {
+        assert_eq!(Report::Vendor, Report::Vendor);
+        assert_eq!(Report::Unknown, Report::Unknown);
+        assert_ne!(Report::Vendor, Report::Unknown);
+
+        let kb = Report::Keyboard(KeyboardReport { modifier: 0, keycodes: vec![] });
+        let cons = Report::Consumer(ConsumerReport { bits: ConsumerBits(0x01) });
+        assert_ne!(kb, cons);
+    }
+}

@@ -109,7 +109,17 @@ impl Injector for CGEventInjector {
     }
 
     fn inject_mouse_move(&self, dx: f64, dy: f64) -> Result<(), Error> {
-        let pos = ffi::CGPoint { x: dx, y: dy };
+        // The trait contract is a RELATIVE move, but CGEventCreateMouseEvent
+        // takes absolute coordinates. Read the current cursor position and
+        // add the delta.
+        let cur_event = unsafe { ffi::CGEventCreate(std::ptr::null_mut()) };
+        if cur_event.is_null() {
+            return Err(Error::Inject("CGEventCreate returned NULL".into()));
+        }
+        let cur = unsafe { ffi::CGEventGetLocation(cur_event) };
+        unsafe { ffi::CFRelease(cur_event) };
+
+        let pos = ffi::CGPoint { x: cur.x + dx, y: cur.y + dy };
         let event = unsafe {
             ffi::CGEventCreateMouseEvent(self.source, ffi::CG_EVENT_MOUSE_MOVED, pos, 0)
         };
@@ -122,10 +132,25 @@ impl Injector for CGEventInjector {
     }
 
     fn inject_mouse_click(&self, btn: u8, x: Option<f64>, y: Option<f64>) -> Result<(), Error> {
-        if let (Some(px), Some(py)) = (x, y) {
-            let abs = ffi::CGPoint { x: px, y: py };
-            unsafe { ffi::CGWarpMouseCursorPosition(abs) };
-        }
+        // Determine the click position: explicit target coordinates if given,
+        // otherwise the current cursor position. CGEventCreateMouseEvent takes
+        // absolute coordinates, so (0,0) would click the top-left corner.
+        let pos = match (x, y) {
+            (Some(px), Some(py)) => {
+                let abs = ffi::CGPoint { x: px, y: py };
+                unsafe { ffi::CGWarpMouseCursorPosition(abs) };
+                abs
+            }
+            _ => {
+                let cur_event = unsafe { ffi::CGEventCreate(std::ptr::null_mut()) };
+                if cur_event.is_null() {
+                    return Err(Error::Inject("CGEventCreate returned NULL".into()));
+                }
+                let cur = unsafe { ffi::CGEventGetLocation(cur_event) };
+                unsafe { ffi::CFRelease(cur_event) };
+                cur
+            }
+        };
 
         let (down_type, up_type) = match btn {
             1 => (ffi::CG_EVENT_LEFT_MOUSE_DOWN, ffi::CG_EVENT_LEFT_MOUSE_UP),
@@ -141,7 +166,6 @@ impl Injector for CGEventInjector {
             _ => 0,
         };
 
-        let pos = ffi::CGPoint { x: 0.0, y: 0.0 };
         let down = unsafe { ffi::CGEventCreateMouseEvent(self.source, down_type, pos, button) };
         if down.is_null() {
             return Err(Error::Inject("CGEventCreateMouseEvent (down) returned NULL".into()));
@@ -203,4 +227,49 @@ fn modifier_mask_to_cgflags(mask: u8) -> u64 {
     if mask & 4 != 0 { flags |= ffi::CG_EVENT_FLAG_MASK_ALTERNATE; }
     if mask & 8 != 0 { flags |= ffi::CG_EVENT_FLAG_MASK_COMMAND; }
     flags
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn modifier_mask_to_cgflags_empty() {
+        assert_eq!(modifier_mask_to_cgflags(0), 0);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_control() {
+        assert_eq!(modifier_mask_to_cgflags(1), ffi::CG_EVENT_FLAG_MASK_CONTROL);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_shift() {
+        assert_eq!(modifier_mask_to_cgflags(2), ffi::CG_EVENT_FLAG_MASK_SHIFT);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_alternate() {
+        assert_eq!(modifier_mask_to_cgflags(4), ffi::CG_EVENT_FLAG_MASK_ALTERNATE);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_command() {
+        assert_eq!(modifier_mask_to_cgflags(8), ffi::CG_EVENT_FLAG_MASK_COMMAND);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_all() {
+        let expected = ffi::CG_EVENT_FLAG_MASK_CONTROL
+            | ffi::CG_EVENT_FLAG_MASK_SHIFT
+            | ffi::CG_EVENT_FLAG_MASK_ALTERNATE
+            | ffi::CG_EVENT_FLAG_MASK_COMMAND;
+        assert_eq!(modifier_mask_to_cgflags(1 | 2 | 4 | 8), expected);
+    }
+
+    #[test]
+    fn modifier_mask_to_cgflags_unknown_bits_ignored() {
+        // Bits outside 0x0F are ignored (no panic, no flag set).
+        assert_eq!(modifier_mask_to_cgflags(0xF0), 0);
+    }
 }

@@ -26,3 +26,74 @@ impl ConsumerBits {
     pub fn has_mute(&self) -> bool     { self.0 & 0x04 != 0 }
     pub fn has_play_pause(&self) -> bool { self.0 & 0x40 != 0 }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn consumer_bits_vol_up() {
+        assert!(ConsumerBits(0x01).has_vol_up());
+        assert!(!ConsumerBits(0x01).has_vol_down());
+        assert!(!ConsumerBits(0x01).has_mute());
+        assert!(!ConsumerBits(0x01).has_play_pause());
+    }
+
+    #[test]
+    fn consumer_bits_vol_down() {
+        assert!(ConsumerBits(0x02).has_vol_down());
+        assert!(!ConsumerBits(0x02).has_vol_up());
+    }
+
+    #[test]
+    fn consumer_bits_mute() {
+        assert!(ConsumerBits(0x04).has_mute());
+        assert!(!ConsumerBits(0x04).has_play_pause());
+    }
+
+    #[test]
+    fn consumer_bits_play_pause() {
+        assert!(ConsumerBits(0x40).has_play_pause());
+        assert!(!ConsumerBits(0x40).has_mute());
+    }
+
+    #[test]
+    fn consumer_bits_combined() {
+        let bits = ConsumerBits(0x01 | 0x02 | 0x04 | 0x40);
+        assert!(bits.has_vol_up());
+        assert!(bits.has_vol_down());
+        assert!(bits.has_mute());
+        assert!(bits.has_play_pause());
+    }
+
+    #[test]
+    fn consumer_bits_zero_all_false() {
+        let bits = ConsumerBits(0x00);
+        assert!(!bits.has_vol_up());
+        assert!(!bits.has_vol_down());
+        assert!(!bits.has_mute());
+        assert!(!bits.has_play_pause());
+    }
+
+    #[test]
+    fn keycode_constants_have_expected_values() {
+        assert_eq!(KeyCode::BTN_TOP_LEFT.0, 0x0F);
+        assert_eq!(KeyCode::BTN_TOP_LEFT_HOLD.0, 0x14);
+        assert_eq!(KeyCode::BTN_BOTTOM_RIGHT.0, 0x46);
+        assert_eq!(KeyCode::BTN_BOTTOM_RIGHT_HOLD.0, 0x20);
+    }
+
+    #[test]
+    fn keycode_is_hashable_and_eq() {
+        let mut set = HashSet::new();
+        set.insert(KeyCode::BTN_TOP_LEFT);
+        // Equal keycodes dedupe.
+        set.insert(KeyCode(0x0F));
+        assert_eq!(set.len(), 1);
+        assert!(set.contains(&KeyCode::BTN_TOP_LEFT));
+        // A distinct code is a separate entry.
+        set.insert(KeyCode::BTN_BOTTOM_RIGHT);
+        assert_eq!(set.len(), 2);
+    }
+}

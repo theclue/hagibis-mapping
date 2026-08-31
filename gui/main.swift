@@ -13,7 +13,14 @@ import Foundation
 
 if geteuid() != 0 {
     if let execPath = Bundle.main.executablePath {
-        _ = execPath.withCString { hagibis_elevate($0) }
+        let ok = execPath.withCString { hagibis_elevate($0) }
+        if ok != 0 {
+            let alert = NSAlert()
+            alert.messageText = "Hagibis Mapping needs administrator privileges"
+            alert.informativeText = "The app could not be elevated. Re-launch it from Finder or run it with sudo."
+            alert.alertStyle = .critical
+            alert.runModal()
+        }
     }
     exit(0)
 }
@@ -21,8 +28,6 @@ if geteuid() != 0 {
 // ── Key capture text field ──────────────────────────────────────────────
 
 class KeyCaptureField: NSTextField {
-    var onKeyCombo: ((String) -> Void)?
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         interpret(event); return true
     }
@@ -54,7 +59,6 @@ class KeyCaptureField: NSTextField {
         else { return }
         let combo = parts.joined(separator: "+")
         stringValue = combo
-        onKeyCombo?(combo)
     }
 }
 
@@ -123,8 +127,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             guard let addr = ptr.baseAddress else { return 0 }
             return hagibis_status_json(addr, 8192)
         }
-        guard len > 0,
-              let json = String(bytes: Data(bytes: buf, count: Int(len)), encoding: .utf8),
+        guard len > 0 else { return }
+        let n = min(Int(len), buf.count)
+        guard let json = String(bytes: Data(bytes: buf, count: n), encoding: .utf8),
               let data = json.data(using: .utf8),
               let s = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
 
@@ -212,7 +217,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
         w.title = "Hagibis Mapping"; w.center(); w.isReleasedWhenClosed = false; w.delegate = self
-        let cv = w.contentView!
+        guard let cv = w.contentView else { return }
         let iv = NSImageView(frame: NSRect(x: 20, y: 60, width: dispW, height: imgDH))
         iv.imageScaling = .scaleProportionallyUpOrDown
         if let rp = Bundle.main.resourcePath { iv.image = NSImage(contentsOfFile: rp + "/hub.png") }
@@ -288,8 +293,9 @@ extension AppDelegate {
             guard let addr = ptr.baseAddress else { return 0 }
             return hagibis_config_json(addr, 65536)
         }
-        guard len > 0,
-              let json = String(bytes: Data(bytes: buf, count: Int(len)), encoding: .utf8),
+        guard len > 0 else { return nil }
+        let n = min(Int(len), buf.count)
+        guard let json = String(bytes: Data(bytes: buf, count: n), encoding: .utf8),
               let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
         else { return nil }
@@ -337,10 +343,13 @@ extension AppDelegate {
 struct MediaKeyItem { let label: String; let keyType: UInt8 }
 struct MouseItem { let label: String; let type: String; let btn: UInt8; let dx: Double; let dy: Double }
 
+// Only media keys supported by BOTH platforms are offered. macOS
+// inject_media_key accepts 0,1,7,16; Windows accepts 0,1,7,16,17,18.
+// Brightness+/− and Eject are macOS-only system events and are excluded
+// here so a binding saved on macOS does not silently fail on Windows.
 let mediaKeys: [MediaKeyItem] = [
     MediaKeyItem(label: "Vol+", keyType: 0), MediaKeyItem(label: "Vol−", keyType: 1), MediaKeyItem(label: "Mute", keyType: 7),
-    MediaKeyItem(label: "Play/Pause", keyType: 16), MediaKeyItem(label: "Next Track", keyType: 17), MediaKeyItem(label: "Previous Track", keyType: 18),
-    MediaKeyItem(label: "Brightness+", keyType: 2), MediaKeyItem(label: "Brightness−", keyType: 3), MediaKeyItem(label: "Eject", keyType: 14),
+    MediaKeyItem(label: "Play/Pause", keyType: 16),
 ]
 
 let mouseGestures: [MouseItem] = [
@@ -363,7 +372,7 @@ extension AppDelegate {
                            backing: .buffered, defer: false)
         win.title = "Edit Binding"
         win.center(); win.isReleasedWhenClosed = false
-        let cv = win.contentView!
+        guard let cv = win.contentView else { return }
 
         // App dropdown
         let appLbl = NSTextField(labelWithString: "Application:")
@@ -604,8 +613,15 @@ extension AppDelegate {
         }
 
         myLog(2, "editor", "saving key=\(edKey) app=\(chosenAppName) type=\(edCurType)")
-        _ = writeConfig(edConfig)
-        closeEditor()
+        if writeConfig(edConfig) {
+            closeEditor()
+        } else {
+            let alert = NSAlert()
+            alert.messageText = "Save failed"
+            alert.informativeText = "The configuration could not be written. Check the log for details."
+            alert.alertStyle = .warning
+            alert.runModal()
+        }
     }
 }
 

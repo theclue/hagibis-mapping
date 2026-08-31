@@ -78,8 +78,9 @@ sed \
     -e "s|@PROJECT_ROOT@|$(pwd)|g" \
     Makefile.in > Makefile
 
-# ── Generate Cargo.toml and Info.plist from templates ───────────────────────
-sed "s|@APP_VERSION@|$APP_VERSION|g" Cargo.toml.in > Cargo.toml
+# ── Generate Makefile and Info.plist from templates ─────────────────────────
+# Cargo.toml is committed (version pinned in the manifest) and is no longer
+# generated here.
 if [ "$TARGET_OS" = macos ]; then
     sed "s|@APP_VERSION@|$APP_VERSION|g" gui/Info.plist.in > gui/Info.plist
 fi

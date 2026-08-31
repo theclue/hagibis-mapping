@@ -9,7 +9,7 @@ impl SendInputInjector {
     pub fn new() -> Self { Self }
 }
 
-fn send_key(vk: u16, flags: u32) {
+fn send_key(vk: u16, flags: u32) -> Result<(), Error> {
     let input = ffi::INPUT {
         type_: ffi::INPUT_KEYBOARD,
         u: ffi::INPUT_UNION {
@@ -22,32 +22,38 @@ fn send_key(vk: u16, flags: u32) {
             },
         },
     };
-    unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+    let sent = unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+    if sent == 0 {
+        return Err(Error::Inject(format!(
+            "SendInput failed (key vk=0x{:04X} flags=0x{:08X})",
+            vk, flags
+        )));
+    }
+    Ok(())
 }
 
 impl Injector for SendInputInjector {
     fn inject_key(&self, vk: u16, down: bool) -> Result<(), Error> {
         let flags = if down { 0 } else { ffi::KEYEVENTF_KEYUP };
-        send_key(vk, flags);
-        Ok(())
+        send_key(vk, flags)
     }
 
     fn inject_key_combo(&self, vk: u16, modifiers: u8) -> Result<(), Error> {
         // 1. Press modifiers
-        if modifiers & 1 != 0 { send_key(ffi::VK_CONTROL, 0); }
-        if modifiers & 2 != 0 { send_key(ffi::VK_SHIFT, 0); }
-        if modifiers & 4 != 0 { send_key(ffi::VK_MENU, 0); }
-        if modifiers & 8 != 0 { send_key(ffi::VK_LWIN, 0); }
+        if modifiers & 1 != 0 { send_key(ffi::VK_CONTROL, 0)?; }
+        if modifiers & 2 != 0 { send_key(ffi::VK_SHIFT, 0)?; }
+        if modifiers & 4 != 0 { send_key(ffi::VK_MENU, 0)?; }
+        if modifiers & 8 != 0 { send_key(ffi::VK_LWIN, 0)?; }
 
         // 2. Press and release main key
-        send_key(vk, 0);
-        send_key(vk, ffi::KEYEVENTF_KEYUP);
+        send_key(vk, 0)?;
+        send_key(vk, ffi::KEYEVENTF_KEYUP)?;
 
         // 3. Release modifiers (reverse order)
-        if modifiers & 8 != 0 { send_key(ffi::VK_LWIN, ffi::KEYEVENTF_KEYUP); }
-        if modifiers & 4 != 0 { send_key(ffi::VK_MENU, ffi::KEYEVENTF_KEYUP); }
-        if modifiers & 2 != 0 { send_key(ffi::VK_SHIFT, ffi::KEYEVENTF_KEYUP); }
-        if modifiers & 1 != 0 { send_key(ffi::VK_CONTROL, ffi::KEYEVENTF_KEYUP); }
+        if modifiers & 8 != 0 { send_key(ffi::VK_LWIN, ffi::KEYEVENTF_KEYUP)?; }
+        if modifiers & 4 != 0 { send_key(ffi::VK_MENU, ffi::KEYEVENTF_KEYUP)?; }
+        if modifiers & 2 != 0 { send_key(ffi::VK_SHIFT, ffi::KEYEVENTF_KEYUP)?; }
+        if modifiers & 1 != 0 { send_key(ffi::VK_CONTROL, ffi::KEYEVENTF_KEYUP)?; }
 
         Ok(())
     }
@@ -64,8 +70,8 @@ impl Injector for SendInputInjector {
             // equivalent and are intentionally rejected here.
             _ => return Err(Error::Inject(format!("unknown media key_type: {}", key_type))),
         };
-        send_key(vk, 0);
-        send_key(vk, ffi::KEYEVENTF_KEYUP);
+        send_key(vk, 0)?;
+        send_key(vk, ffi::KEYEVENTF_KEYUP)?;
         Ok(())
     }
 
@@ -117,7 +123,10 @@ impl Injector for SendInputInjector {
                 },
             },
         };
-        unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+        let sent = unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+        if sent == 0 {
+            return Err(Error::Inject("SendInput failed (mouse move)".into()));
+        }
         Ok(())
     }
 
@@ -139,7 +148,11 @@ impl Injector for SendInputInjector {
                 },
             },
         };
-        unsafe { ffi::SendInput(1, &input_down, std::mem::size_of::<ffi::INPUT>() as i32) };
+        let sent_down =
+            unsafe { ffi::SendInput(1, &input_down, std::mem::size_of::<ffi::INPUT>() as i32) };
+        if sent_down == 0 {
+            return Err(Error::Inject("SendInput failed (mouse down)".into()));
+        }
 
         let input_up = ffi::INPUT {
             type_: ffi::INPUT_MOUSE,
@@ -151,7 +164,11 @@ impl Injector for SendInputInjector {
                 },
             },
         };
-        unsafe { ffi::SendInput(1, &input_up, std::mem::size_of::<ffi::INPUT>() as i32) };
+        let sent_up =
+            unsafe { ffi::SendInput(1, &input_up, std::mem::size_of::<ffi::INPUT>() as i32) };
+        if sent_up == 0 {
+            return Err(Error::Inject("SendInput failed (mouse up)".into()));
+        }
 
         Ok(())
     }
@@ -165,14 +182,21 @@ impl Injector for SendInputInjector {
                     mi: ffi::MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dy * 120.0) as u32, // WHEEL_DELTA = 120
+                        // Cast through i32 first: `(dy * 120.0) as u32` would
+                        // saturate to 0 for negative deltas, breaking scroll
+                        // down. The i32 cast preserves the two's-complement
+                        // bit pattern that MOUSEEVENTF_WHEEL expects.
+                        mouseData: (dy * 120.0) as i32 as u32, // WHEEL_DELTA = 120
                         dwFlags: ffi::MOUSEEVENTF_WHEEL,
                         time: 0,
                         dwExtraInfo: 0,
                     },
                 },
             };
-            unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+            let sent = unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+            if sent == 0 {
+                return Err(Error::Inject("SendInput failed (wheel)".into()));
+            }
         }
         // Horizontal scroll (HWHEEL) — Vista+
         if dx != 0.0 {
@@ -182,14 +206,17 @@ impl Injector for SendInputInjector {
                     mi: ffi::MOUSEINPUT {
                         dx: 0,
                         dy: 0,
-                        mouseData: (dx * 120.0) as u32,
+                        mouseData: (dx * 120.0) as i32 as u32,
                         dwFlags: ffi::MOUSEEVENTF_HWHEEL,
                         time: 0,
                         dwExtraInfo: 0,
                     },
                 },
             };
-            unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+            let sent = unsafe { ffi::SendInput(1, &input, std::mem::size_of::<ffi::INPUT>() as i32) };
+            if sent == 0 {
+                return Err(Error::Inject("SendInput failed (hwheel)".into()));
+            }
         }
         Ok(())
     }

@@ -190,7 +190,8 @@ impl DeviceMatch {
 }
 
 fn parse_hex_u16(s: &str) -> Option<u16> {
-    let s = s.trim().strip_prefix("0x").unwrap_or(s);
+    let s = s.trim();
+    let s = s.strip_prefix("0x").unwrap_or(s);
     u16::from_str_radix(s, 16).ok()
 }
 
@@ -230,6 +231,21 @@ pub struct ButtonMappingSet {
     pub knob_ccw:                 Option<TargetEvent>,
     #[serde(default)]
     pub knob_click:               Option<TargetEvent>,
+}
+
+impl Default for ButtonMappingSet {
+    fn default() -> Self {
+        Self {
+            button_bottom_right: None,
+            button_bottom_right_hold: None,
+            button_top_left: None,
+            button_top_left_hold: None,
+            play_pause: None,
+            knob_cw: None,
+            knob_ccw: None,
+            knob_click: None,
+        }
+    }
 }
 
 impl ButtonMappingSet {
@@ -290,6 +306,18 @@ pub struct Config {
     /// Set to true to enable binding these events.
     #[serde(default)]
     pub allow_destructive: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            device: DeviceConfig { seize: vec![] },
+            default: ButtonMappingSet::default(),
+            profiles: vec![],
+            logging: LoggingConfig::default(),
+            allow_destructive: false,
+        }
+    }
 }
 
 #[cfg(test)]

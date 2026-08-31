@@ -137,3 +137,87 @@ loglevel = "debug"
 "##
     .to_string()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::types::{Config, TargetEvent};
+
+    fn parsed() -> Config {
+        toml::from_str::<Config>(&default_config_toml())
+            .expect("default_config_toml() must be valid TOML parsing into Config")
+    }
+
+    #[test]
+    fn default_config_toml_is_valid_toml() {
+        // Parsing must succeed — this is the runtime bootstrap path, so an
+        // invalid default TOML would be a fatal, immediate bug.
+        let _ = parsed();
+    }
+
+    #[test]
+    fn default_config_contains_expected_device_seize() {
+        let config = parsed();
+        assert_eq!(config.device.seize.len(), 3, "expected 3 seize entries");
+
+        let first = &config.device.seize[0];
+        assert_eq!(first.vendor_id, "0x05AC");
+        assert_eq!(first.product_id, "0x029C");
+        assert_eq!(first.usage_page, Some(1));
+        assert_eq!(first.usage, Some(6));
+
+        let second = &config.device.seize[1];
+        assert_eq!(second.vendor_id, "0x05AC");
+        assert_eq!(second.usage_page, Some(12));
+
+        let third = &config.device.seize[2];
+        assert_eq!(third.vendor_id, "0x0C76");
+        assert_eq!(third.product_id, "0x1710");
+    }
+
+    #[test]
+    fn default_config_contains_expected_bindings() {
+        let config = parsed();
+
+        fn keyboard_binding(event: &Option<TargetEvent>) -> &str {
+            match event {
+                Some(TargetEvent::Keyboard { binding, .. }) => binding.as_str(),
+                _ => panic!("expected Keyboard binding"),
+            }
+        }
+
+        assert_eq!(
+            keyboard_binding(&config.default.button_top_left),
+            "Shift+Cmd+N"
+        );
+        assert_eq!(
+            keyboard_binding(&config.default.button_top_left_hold),
+            "Cmd+T"
+        );
+        assert_eq!(
+            keyboard_binding(&config.default.button_bottom_right),
+            "Shift+Cmd+4"
+        );
+        assert_eq!(
+            keyboard_binding(&config.default.button_bottom_right_hold),
+            "Shift+Cmd+3"
+        );
+
+        fn media_key(event: &Option<TargetEvent>) -> u8 {
+            match event {
+                Some(TargetEvent::MediaKey { key_type, .. }) => *key_type,
+                _ => panic!("expected MediaKey"),
+            }
+        }
+        assert_eq!(media_key(&config.default.play_pause), 16);
+        assert_eq!(media_key(&config.default.knob_cw), 0);
+        assert_eq!(media_key(&config.default.knob_ccw), 1);
+        assert_eq!(media_key(&config.default.knob_click), 7);
+    }
+
+    #[test]
+    fn default_config_logging_is_debug() {
+        let config = parsed();
+        assert_eq!(config.logging.loglevel, "debug");
+    }
+}

@@ -86,6 +86,30 @@ All available targets
 make help
 ```
 
+## Build su Windows
+
+Prerequisiti minimi:
+
+- **Rust toolchain** con target MSVC: installa via [rustup](https://rustup.rs)
+  e seleziona il toolchain `stable-x86_64-pc-windows-msvc`.
+- **Visual Studio Build Tools** (o Visual Studio) con il workload
+  "Sviluppo desktop in C++" — serve il linker MSVC (`link.exe`) e gli
+  header Windows SDK.
+
+Comandi (da PowerShell, nella root del progetto):
+
+```powershell
+.\scripts\build.ps1            # cargo build (debug)
+.\scripts\build.ps1 -Release   # cargo build --release
+.\scripts\test.ps1             # cargo test --lib
+.\scripts\test.ps1 -Filter foo # test che matchano "foo"
+.\scripts\coverage.ps1         # cargo llvm-cov --lib --lcov
+```
+
+Nota: `make dist` (bundle .app + DMG) è **solo macOS**. Su Windows il
+prodotto è il binario `target\debug\hagibis_hub_mapper.exe` (o
+`target\release\...`). La GUI nativa è attualmente macOS-only.
+
 ## License
 
 MIT — see [LICENSE](LICENSE).

@@ -167,7 +167,14 @@ unsafe extern "system" fn low_level_keyboard_hook(
         // If the hub recently emitted this VK code, suppress the event
         // by returning a non-zero value.
         let vk = info.vkCode as u16;
-        if let Ok(guard) = G_HUB_VKCODES.lock() {
+        if let Ok(mut guard) = G_HUB_VKCODES.lock() {
+            // TTL: entries expire after a few seconds. Without this, a stale
+            // entry (e.g. the hub was unplugged mid-press, or a modifier was
+            // left in the map) would keep the key suppressed system-wide
+            // indefinitely.
+            const VK_TTL: std::time::Duration = std::time::Duration::from_secs(3);
+            let now = std::time::Instant::now();
+            guard.retain(|_, ts| now.duration_since(*ts) < VK_TTL);
             if guard.contains_key(&vk) {
                 return 1;
             }
@@ -333,7 +340,24 @@ unsafe extern "system" fn wndproc(
     }
 
     let hid_data = &buf[data_begin..data_begin + data_len];
-    let report_id = hid_data[0] as u32;
+
+    // ── Report ID heuristic ─────────────────────────────────────────────
+    // The hub's HID interfaces do NOT emit a report ID byte: the raw data
+    // starts directly with the report payload.  Using hid_data[0] as the
+    // report ID would misparse keyboard reports (byte 0 is the modifier
+    // byte, e.g. 0x08 for Shift) and consumer reports (byte 0 is the
+    // consumer bitmask) — which is why keyboard-with-modifiers and the
+    // consumer knob were dead on Windows.
+    //
+    // Canonical raw-input handling for report-ID-less devices:
+    //   - dwSizeHid == 8 → Interface 0 keyboard report (no report ID)
+    //   - dwSizeHid == 4 → Interface 1 consumer report (no report ID)
+    //   - otherwise      → the report carries a report ID byte in hid_data[0]
+    //                      (e.g. Interface 2 media keys 0x52 / composite 0x01)
+    let report_id = match dw_size_hid {
+        8 | 4 => 0,
+        _ => hid_data[0] as u32,
+    };
     let report = parse(hid_data, report_id, hid_data.len());
 
     // ── Track hub VK codes for the low-level keyboard hook ──────────
@@ -495,6 +519,15 @@ impl HIDBackend for WinHIDManager {
                 ffi::DEVICE_NOTIFY_WINDOW_HANDLE,
             )
         };
+        if self.dev_notify_handle.is_null() {
+            // Non-fatal: without device notifications the wndproc cannot
+            // detect unplug via WM_DEVICECHANGE, so the engine degrades to
+            // polling. The seize itself still works.
+            crate::logging::warn_log(
+                "seize",
+                "RegisterDeviceNotificationW failed — device unplug detection degraded",
+            );
+        }
 
         *self.running.lock().unwrap_or_else(|e| e.into_inner()) = true;
         // Share the device_present flag with the wndproc so WM_DEVICECHANGE

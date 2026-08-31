@@ -147,6 +147,8 @@ pub struct CGPoint {
 
 unsafe extern "C" {
     pub fn CGEventSourceCreate(state_id: i32) -> *mut std::ffi::c_void;
+    pub fn CGEventCreate(source: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+    pub fn CGEventGetLocation(event: *mut std::ffi::c_void) -> CGPoint;
     pub fn CGEventCreateKeyboardEvent(source: *mut std::ffi::c_void, vk: u16, key_down: bool) -> *mut std::ffi::c_void;
     pub fn CGEventCreateMouseEvent(
         source: *mut std::ffi::c_void,

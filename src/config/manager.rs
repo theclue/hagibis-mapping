@@ -21,8 +21,31 @@ use super::types::Config;
 fn is_safe_file(file: &std::fs::File) -> bool {
     use std::os::unix::fs::MetadataExt;
     match file.metadata() {
-        // Reject if group-writable (0o020) or world-writable (0o002)
-        Ok(meta) => meta.mode() & 0o022 == 0,
+        Ok(meta) => {
+            // Must be a regular file — a device, fifo, socket or directory
+            // at the config path is never acceptable.
+            if !meta.is_file() {
+                return false;
+            }
+            // Reject if group-writable (0o020) or world-writable (0o002)
+            if meta.mode() & 0o022 != 0 {
+                return false;
+            }
+            // If we can determine the current uid, the file must be owned
+            // by us — a config owned by another user is suspicious.
+            // Exception: when running as root (e.g. via sudo), also accept a
+            // file owned by the invoking (real) user — the privileged engine
+            // is commonly launched with sudo while the config lives in the
+            // console user's home directory.
+            unsafe extern "C" { fn geteuid() -> u32; }
+            unsafe extern "C" { fn getuid() -> u32; }
+            let euid = unsafe { geteuid() };
+            let uid = meta.uid();
+            if uid != euid && !(euid == 0 && uid == unsafe { getuid() }) {
+                return false;
+            }
+            true
+        }
         // Can't stat the open fd — be conservative and refuse.
         Err(_) => false,
     }
@@ -37,21 +60,53 @@ fn is_safe_file(_file: &std::fs::File) -> bool { true }
 /// (load or save). If the lock cannot be acquired, another instance is
 /// presumed active — callers SHOULD use built-in defaults and refuse to
 /// read/write the config file.
+///
+/// On Windows the lock is a no-op: `File::open` on a directory fails there,
+/// which previously made the config permanently unreadable/unsavable. The
+/// single-instance lock is therefore absent on Windows (documented trade-off).
+#[cfg(unix)]
 fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
     let dir = path.parent().unwrap_or(Path::new("."));
     let dir_file = std::fs::File::open(dir)?;
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = dir_file.as_raw_fd();
-        unsafe extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
-        const LOCK_EX: i32 = 0x02;
-        const LOCK_NB: i32 = 0x04;
-        if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == -1 {
-            return Err(std::io::Error::last_os_error());
-        }
+    use std::os::fd::AsRawFd;
+    let fd = dir_file.as_raw_fd();
+    unsafe extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
+    const LOCK_EX: i32 = 0x02;
+    const LOCK_NB: i32 = 0x04;
+    if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == -1 {
+        return Err(std::io::Error::last_os_error());
     }
     Ok(dir_file)
+}
+
+/// Windows: no-op lock — see the doc comment on the unix variant. The handle
+/// is held purely as a RAII guard; no locking semantics are implied.
+#[cfg(not(unix))]
+fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
+    std::fs::OpenOptions::new().read(true).create(true).open(path)
+}
+
+/// Open the config file for reading.
+///
+/// On unix this uses O_NOFOLLOW (same as the write path) so a symlink at the
+/// config path cannot redirect the read to an arbitrary file.
+#[cfg(unix)]
+fn open_config_read(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    const O_NOFOLLOW: i32 = 0x0100;
+    std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path)
+}
+
+#[cfg(not(unix))]
+fn open_config_read(path: &Path) -> std::io::Result<std::fs::File> {
+    std::fs::File::open(path)
+}
+
+/// Parse the built-in default config. The TOML is a compile-time constant, so
+/// this cannot fail in practice; the fallback is defensive only (no panic on
+/// runtime paths).
+fn default_config() -> Config {
+    toml::from_str::<Config>(&defaults::default_config_toml()).unwrap_or_default()
 }
 
 /// Load config from `path`.  If the file doesn't exist, write the
@@ -64,13 +119,12 @@ pub fn load_or_default(path: &Path) -> Config {
         Err(_) => {
             eprintln!("another override-hub instance is running — using built-in defaults");
             crate::logging::warn_log("config", "directory lock held by another instance, using defaults");
-            return toml::from_str::<Config>(&defaults::default_config_toml())
-                .expect("default config TOML is valid");
+            return default_config();
         }
     };
 
     // Open ONCE; check permissions and read from the same descriptor.
-    match std::fs::File::open(path) {
+    match open_config_read(path) {
         Ok(mut file) => {
             if !is_safe_file(&file) {
                 eprintln!(
@@ -81,8 +135,7 @@ pub fn load_or_default(path: &Path) -> Config {
                 crate::logging::error_log("config", "refusing group/world-writable config");
                 // Fall back to built-in defaults WITHOUT reading the untrusted
                 // file and WITHOUT overwriting it.
-                return toml::from_str::<Config>(&defaults::default_config_toml())
-                    .expect("default config TOML is valid");
+                return default_config();
             }
 
             let mut content = String::new();
@@ -112,7 +165,7 @@ pub fn load_or_default(path: &Path) -> Config {
         eprintln!("default config written to {}", path.display());
     }
 
-    toml::from_str::<Config>(&raw).expect("default config TOML is valid")
+    default_config()
 }
 
 /// Write `config` to `path` as TOML (used by GUI/config reload).
@@ -165,7 +218,9 @@ fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
         // Declared inline to avoid pulling in the libc crate.
         let fd = file.as_raw_fd();
         unsafe extern "C" { fn fchmod(filedes: i32, mode: u16) -> i32; }
-        let _ = unsafe { fchmod(fd, 0o600) };
+        if unsafe { fchmod(fd, 0o600) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
         drop(file);
 
         std::fs::rename(&tmp_path, path)
@@ -430,6 +485,84 @@ mod tests {
         );
 
         drop(_lock);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Error paths (security hardening) ─────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_config_is_not_followed_or_overwritten() {
+        let dir = std::env::temp_dir().join("override-hub-test-symlink");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Target file: valid TOML whose loglevel differs from the default.
+        let mut alt = default_config();
+        alt.logging.loglevel = "warn".into();
+        let alt_content = toml::to_string_pretty(&alt).unwrap();
+        let target = dir.join("real.toml");
+        std::fs::write(&target, &alt_content).unwrap();
+
+        // config.toml → real.toml symlink.
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        let config = load_or_default(&path);
+
+        // The read path uses O_NOFOLLOW → the symlink target must NOT be
+        // read, so we fall back to built-in defaults (loglevel "debug").
+        assert_eq!(config.logging.loglevel, "debug");
+
+        // The symlink target must remain untouched (no symlink-follow write).
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), alt_content);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn group_writable_config_is_rejected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join("override-hub-test-groupw");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        let mut alt = default_config();
+        alt.logging.loglevel = "warn".into();
+        let alt_content = toml::to_string_pretty(&alt).unwrap();
+        std::fs::write(&path, &alt_content).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o620)).unwrap();
+
+        let config = load_or_default(&path);
+
+        // Group-writable (0o020) → refused → fall back to defaults.
+        assert_eq!(config.logging.loglevel, "debug");
+        // And the untrusted file must not have been overwritten.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), alt_content);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_toml_falls_back_to_default_without_panicking() {
+        let dir = std::env::temp_dir().join("override-hub-test-badtoml");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        std::fs::write(&path, "this is {{{ not valid toml").unwrap();
+
+        // Must not panic; must return a valid default Config.
+        let config = load_or_default(&path);
+        assert_eq!(config.logging.loglevel, "debug");
+
+        // The invalid file is regenerated with the documented defaults.
+        let regenerated = std::fs::read_to_string(&path).unwrap();
+        assert!(regenerated.contains("[default]"), "config should be regenerated with defaults");
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

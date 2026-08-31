@@ -72,6 +72,14 @@ fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
     }
 }
 
+/// Parse the built-in default config TOML. The string is a compile-time
+/// constant, so this cannot fail in practice; the error path is defensive
+/// (no panic on runtime paths).
+fn default_config() -> Result<Config, String> {
+    toml::from_str(&crate::config::defaults::default_config_toml())
+        .map_err(|e| e.to_string())
+}
+
 #[derive(Clone, serde::Serialize)]
 struct Status {
     running: bool,
@@ -155,6 +163,11 @@ unsafe extern "C" {
 
 #[cfg(target_os = "macos")]
 #[repr(C)]
+// NOTE: This hand-rolled `struct passwd` layout is fragile — it must match
+// the system's <pwd.h> exactly. It has been verified correct on macOS 64-bit
+// (arm64 + x86_64). Do NOT add the libc crate to "fix" this; the dependency
+// budget is fixed at 4 runtime deps. If the layout ever breaks, prefer a
+// targeted fix here over a new dependency.
 struct Passwd {
     pw_name: *const std::ffi::c_char,
     pw_passwd: *const std::ffi::c_char,
@@ -185,18 +198,47 @@ fn home_for_uid(uid: u32) -> Option<std::path::PathBuf> {
     if dir.is_empty() { None } else { Some(std::path::PathBuf::from(dir)) }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "windows")]
+fn real_home() -> std::path::PathBuf {
+    // Windows: $HOME is not reliably set, and the GUI and CLI must agree on
+    // config/log locations. %APPDATA% is the canonical per-user config root
+    // (mirrors src/cli.rs).
+    std::env::var("APPDATA").map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::path::PathBuf::from("."))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
 fn real_home() -> std::path::PathBuf {
     std::env::var("HOME").map(std::path::PathBuf::from)
         .unwrap_or_else(|_| std::path::PathBuf::from("."))
 }
 
 fn config_dir() -> std::path::PathBuf {
-    real_home().join("Library/Application Support/override-hub")
+    #[cfg(target_os = "macos")]
+    { real_home().join("Library/Application Support/override-hub") }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("APPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("override-hub")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { real_home().join("override-hub") }
 }
 
 fn log_dir() -> std::path::PathBuf {
-    real_home().join("Library/Logs/override-hub")
+    #[cfg(target_os = "macos")]
+    { real_home().join("Library/Logs/override-hub") }
+    #[cfg(target_os = "windows")]
+    {
+        std::env::var("LOCALAPPDATA")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|_| std::path::PathBuf::from("."))
+            .join("override-hub/logs")
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    { real_home().join("override-hub/logs") }
 }
 
 // ── C FFI functions ──────────────────────────────────────────────────────
@@ -238,15 +280,25 @@ fn hagibis_start_impl() -> i32 {
         logging::warn_log("ffi", &format!(
             "config has invalid binding '{}', falling back to defaults", bad
         ));
-        toml::from_str(&crate::config::defaults::default_config_toml())
-            .expect("default config TOML is valid")
+        match default_config() {
+            Ok(c) => c,
+            Err(e) => {
+                logging::error_log("ffi", &format!("default config parse failed: {}", e));
+                return -1;
+            }
+        }
     } else if !loaded.allow_destructive {
         if let Some(name) = find_destructive_binding(&loaded) {
             logging::warn_log("ffi", &format!(
                 "destructive event '{}' bound but allow_destructive is false, falling back to defaults", name
             ));
-            toml::from_str(&crate::config::defaults::default_config_toml())
-                .expect("default config TOML is valid")
+            match default_config() {
+                Ok(c) => c,
+                Err(e) => {
+                    logging::error_log("ffi", &format!("default config parse failed: {}", e));
+                    return -1;
+                }
+            }
         } else {
             loaded
         }
@@ -522,8 +574,16 @@ fn hagibis_reload_config_impl() -> i32 {
     0
 }
 
+/// Maximum number of bytes `write_cstr` will ever write, regardless of what
+/// the caller claims in `buf_size`. Prevents a hostile/oversized buf_size
+/// from overflowing the caller's actual allocation (CWE-120).
+const MAX_CSTR_BUF: usize = 1 << 20; // 1 MiB
+
 fn write_cstr(s: &str, buf: *mut c_char, buf_size: i32) -> i32 {
-    let max = buf_size as usize - 1;
+    if buf.is_null() || buf_size < 1 {
+        return 0;
+    }
+    let max = (buf_size as usize - 1).min(MAX_CSTR_BUF);
     let mut copy_len = s.len().min(max);
     while copy_len > 0 && !s.is_char_boundary(copy_len) {
         copy_len -= 1;

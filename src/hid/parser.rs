@@ -5,7 +5,7 @@ use super::report::{ConsumerReport, KeyboardReport, MediaKeysReport, Report};
 ///
 /// The buffer includes the report ID byte when present (Interface 2).
 /// Interfaces 0 and 1 have no report ID.
-pub fn parse(data: &[u8], report_id: u32, report_len: usize) -> Report {
+pub fn parse(data: &[u8], report_id: u32, _report_len: usize) -> Report {
     if data.is_empty() {
         return Report::Unknown;
     }
@@ -16,7 +16,7 @@ pub fn parse(data: &[u8], report_id: u32, report_len: usize) -> Report {
 
         // ── Interface 2 media keys (0x52) ─────────────────────────────────
         0x52 => {
-            if report_len >= 2 {
+            if data.len() >= 2 {
                 let b = data[1];
                 Report::MediaKeys(MediaKeysReport {
                     play:         b & 0x01 != 0,
@@ -47,7 +47,7 @@ pub fn parse(data: &[u8], report_id: u32, report_len: usize) -> Report {
 
         // ── No report ID — distinguish by byte length ─────────────────────
         0 => {
-            if report_len >= 8 {
+            if data.len() >= 8 {
                 // Interface 0 keyboard (8 bytes)
                 let modifier = data[0];
                 let keycodes: Vec<KeyCode> = data[2..8]
@@ -56,7 +56,7 @@ pub fn parse(data: &[u8], report_id: u32, report_len: usize) -> Report {
                     .map(|&b| KeyCode(b))
                     .collect();
                 Report::Keyboard(KeyboardReport { modifier, keycodes })
-            } else if report_len >= 4 {
+            } else if data.len() >= 4 {
                 // Interface 1 / audio chip consumer (4 bytes)
                 Report::Consumer(ConsumerReport {
                     bits: ConsumerBits(data[0]),
@@ -191,5 +191,72 @@ mod tests {
         } else {
             panic!("expected Keyboard in interface 2");
         }
+    }
+
+    // ── Truncated buffers ────────────────────────────────────────────────
+
+    #[test]
+    fn media_keys_truncated_buffer_is_unknown() {
+        // Report ID 0x52 needs ≥2 bytes (report id + flag byte).
+        assert_eq!(parse(&[0x52], 0x52, 2), Report::Unknown);
+    }
+
+    #[test]
+    fn composite_keyboard_truncated_buffer_is_unknown() {
+        // Report ID 0x01 needs ≥9 bytes.
+        assert_eq!(parse(&[0x01, 0x08, 0x00, 0x46], 0x01, 9), Report::Unknown);
+    }
+
+    // ── Boundary lengths ─────────────────────────────────────────────────
+
+    #[test]
+    fn media_keys_exact_boundary_length() {
+        // Exactly 2 bytes is the boundary for report ID 0x52.
+        let data = [0x52, 0x02];
+        if let Report::MediaKeys(mk) = parse(&data, 0x52, 2) {
+            assert!(mk.fast_forward);
+            assert!(!mk.play);
+        } else {
+            panic!("expected MediaKeys at exact boundary");
+        }
+    }
+
+    #[test]
+    fn composite_keyboard_exact_boundary_length() {
+        // Exactly 9 bytes is the boundary for report ID 0x01.
+        let data = [0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+        if let Report::Keyboard(kb) = parse(&data, 0x01, 9) {
+            assert_eq!(kb.modifier, 0);
+            assert!(kb.keycodes.is_empty());
+        } else {
+            panic!("expected Keyboard at exact boundary");
+        }
+    }
+
+    // ── Rollover (6 simultaneous keys) ───────────────────────────────────
+
+    #[test]
+    fn if0_keyboard_rollover_six_keys() {
+        let data = [0x00, 0x00, 0x0F, 0x14, 0x46, 0x20, 0x0A, 0x0B];
+        if let Report::Keyboard(kb) = parse(&data, 0, 8) {
+            assert_eq!(kb.keycodes.len(), 6);
+        } else {
+            panic!("expected Keyboard with 6 keys");
+        }
+    }
+
+    // ── data.len() != report_len (length heuristic for report ID 0) ─────
+
+    #[test]
+    fn report_id_zero_length_heuristic() {
+        // 8+ bytes → keyboard; 4..7 bytes → consumer; <4 → unknown.
+        // The _report_len parameter is intentionally unused by the parser.
+        assert!(matches!(parse(&[0x00; 8], 0, 999), Report::Keyboard(_)));
+        assert!(matches!(
+            parse(&[0x01, 0x00, 0x00, 0x00], 0, 999),
+            Report::Consumer(_)
+        ));
+        assert!(matches!(parse(&[0x01, 0x00, 0x00, 0x00, 0x00], 0, 999), Report::Consumer(_)));
+        assert_eq!(parse(&[0x01, 0x00, 0x00], 0, 999), Report::Unknown);
     }
 }

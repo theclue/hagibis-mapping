@@ -45,6 +45,8 @@ struct LogState {
 pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
     #[cfg(unix)]
     let old_umask = unsafe { umask(0o077) };
+    // The log directory is created under umask 0o077 → mode 0700, so only the
+    // owning user can read the logs (they may contain keystroke/state info).
     std::fs::create_dir_all(&dir).map_err(Error::Io)?;
     #[cfg(unix)]
     unsafe { umask(old_umask); }
@@ -101,7 +103,10 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
         let fd = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner())
             .as_ref().map(|s| s.file.as_raw_fd());
         if let Some(fd) = fd {
-            let _ = unsafe { fchmod(fd, 0o644) };
+            // Log file mode 0600 — consistent with the config file. The log
+            // may contain sensitive keystroke/state info, so it must not be
+            // world-readable.
+            let _ = unsafe { fchmod(fd, 0o600) };
         }
     }
 
@@ -154,11 +159,20 @@ fn write_log(level: LogLevel, cat: &str, msg: &str) {
                 LogLevel::Info  => "INFO ",
                 LogLevel::Debug => "DEBUG",
             };
-            let line = format!("{:>8}.{:03} [{}] {}: {}\n", ms / 1000, ms % 1000, level_str, cat, msg);
+            let line = format!("{:>8}.{:03} [{}] {}: {}\n", ms / 1000, ms % 1000, level_str, sanitize(cat), sanitize(msg));
             let _ = state.file.write_all(line.as_bytes());
             let _ = state.file.flush();
         }
     }
+}
+
+/// Strip control characters (including `\r` and `\n`) from a log field.
+/// Prevents log injection (CWE-117): a hostile category or message must not
+/// be able to forge log lines or embed terminal escape sequences.
+fn sanitize(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 // ── Format helpers ────────────────────────────────────────────────────────
@@ -202,6 +216,18 @@ macro_rules! log_error {
 mod tests {
     use super::*;
 
+    // ── Test serialization ────────────────────────────────────────────────
+    // All tests in this module call init(), which mutates the process-global
+    // LOG_STATE (replacing the previously-installed LogState and thereby
+    // dropping its File — which releases the flock held on the prior test's
+    // log file). Running them in parallel makes the flock assertions race.
+    // Serialize every LOG_STATE-touching test behind this mutex.
+    static SERIAL: Mutex<()> = Mutex::new(());
+
+    fn serial() -> std::sync::MutexGuard<'static, ()> {
+        SERIAL.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     // ── O_NOFOLLOW ───────────────────────────────────────────────────────
     // init() opens the log file with O_NOFOLLOW on unix. If hagibis.log is a
     // symlink, the open must fail (prevents symlink redirect attacks).
@@ -209,6 +235,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn init_rejects_symlink_log_path() {
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-nofollow");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -237,6 +264,7 @@ mod tests {
     fn log_file_is_exclusively_locked() {
         use std::os::fd::AsRawFd;
 
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-flock");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -266,6 +294,7 @@ mod tests {
     fn init_creates_log_dir_with_mode_700() {
         use std::os::unix::fs::PermissionsExt;
 
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-log-umask");
         let _ = std::fs::remove_dir_all(&dir);
         // Do NOT pre-create the directory — let init() do it via create_dir_all.
@@ -289,6 +318,7 @@ mod tests {
 
     #[test]
     fn init_rotates_when_log_exceeds_max_size() {
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-rotate");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -326,6 +356,7 @@ mod tests {
 
     #[test]
     fn init_does_not_rotate_small_log() {
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-no-rotate");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -349,6 +380,7 @@ mod tests {
 
     #[test]
     fn init_creates_log_file() {
+        let _serial = serial();
         let dir = std::env::temp_dir().join("override-hub-test-init");
         let _ = std::fs::remove_dir_all(&dir);
 

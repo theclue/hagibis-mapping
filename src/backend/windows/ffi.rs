@@ -255,6 +255,11 @@ pub struct DEV_BROADCAST_DEVICEINTERFACE_W {
     pub dbcc_name: [u16; 1],
 }
 
+// setupapi + hid are linked here (previously via build.rs) so the import
+// libraries are always available to the Windows backend. kernel32/user32 are
+// linked by default by the Rust toolchain and need no explicit attribute.
+#[link(name = "setupapi")]
+#[link(name = "hid")]
 unsafe extern "system" {
     pub fn RegisterDeviceNotificationW(
         hRecipient: HANDLE,
