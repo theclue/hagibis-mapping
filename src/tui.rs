@@ -6,15 +6,15 @@
 use crate::hid::{KeyboardReport, Report};
 
 const CLEAR: &str = "\x1b[2J";
-const HOME:  &str = "\x1b[H";
-pub const HIDE:  &str = "\x1b[?25l";
-pub const SHOW:  &str = "\x1b[?25h";
+const HOME: &str = "\x1b[H";
+pub const HIDE: &str = "\x1b[?25l";
+pub const SHOW: &str = "\x1b[?25h";
 pub const GREEN: &str = "\x1b[1;32m";
-const DIM:   &str = "\x1b[2;37m";
-const CYAN:  &str = "\x1b[1;36m";
+const DIM: &str = "\x1b[2;37m";
+const CYAN: &str = "\x1b[1;36m";
 pub const RESET: &str = "\x1b[0m";
-const ON:    &str = "●";
-const OFF:   &str = "○";
+const ON: &str = "●";
+const OFF: &str = "○";
 
 const TOP_LEFT: &str = "┌";
 const TOP_RIGHT: &str = "┐";
@@ -45,12 +45,18 @@ pub struct TuiState {
 impl TuiState {
     pub fn new() -> Self {
         Self {
-            consumer: 0, keyboard: None, seized: false,
+            consumer: 0,
+            keyboard: None,
+            seized: false,
             focused: String::new(),
-            btn_tl: "?".into(), btn_tl_hold: "?".into(),
-            btn_br: "?".into(), btn_br_hold: "?".into(),
-            knob_cw: "?".into(), knob_ccw: "?".into(),
-            knob_click: "?".into(), play_pause: "?".into(),
+            btn_tl: "?".into(),
+            btn_tl_hold: "?".into(),
+            btn_br: "?".into(),
+            btn_br_hold: "?".into(),
+            knob_cw: "?".into(),
+            knob_ccw: "?".into(),
+            knob_click: "?".into(),
+            play_pause: "?".into(),
         }
     }
 
@@ -70,14 +76,22 @@ impl TuiState {
         out.push_str(CLEAR);
         out.push_str(HOME);
 
-        out.push_str(&self.border(TOP_LEFT, TOP_RIGHT, &format!("{:^inner$}", " HAGIBIS HUB MAPPER ")));
+        out.push_str(&self.border(
+            TOP_LEFT,
+            TOP_RIGHT,
+            &format!("{:^inner$}", " HAGIBIS HUB MAPPER "),
+        ));
         out.push('\n');
         let focus_display = if self.focused.is_empty() {
             "none".to_string()
         } else {
             self.focused.clone()
         };
-        out.push_str(&self.border(VERT, VERT, &format!(" App: {}   Ctrl+C to exit", focus_display)));
+        out.push_str(&self.border(
+            VERT,
+            VERT,
+            &format!(" App: {}   Ctrl+C to exit", focus_display),
+        ));
         out.push('\n');
 
         let rule = "─".repeat(inner);
@@ -88,10 +102,14 @@ impl TuiState {
         out.push_str(&self.border(VERT, VERT, "[Knob & Media]  Consumer reports"));
         out.push('\n');
 
-        let vol_up   = self.bullet(self.consumer & 0x01 != 0);
+        let vol_up = self.bullet(self.consumer & 0x01 != 0);
         let vol_down = self.bullet(self.consumer & 0x02 != 0);
-        let mute     = self.bullet(self.consumer & 0x04 != 0);
-        out.push_str(&self.border(VERT, VERT, &format!("  Knob:  {} Vol+  {} Vol-  {} Mute", vol_up, vol_down, mute)));
+        let mute = self.bullet(self.consumer & 0x04 != 0);
+        out.push_str(&self.border(
+            VERT,
+            VERT,
+            &format!("  Knob:  {} Vol+  {} Vol-  {} Mute", vol_up, vol_down, mute),
+        ));
         out.push('\n');
 
         let play = self.bullet(self.consumer & 0x40 != 0);
@@ -153,7 +171,10 @@ impl TuiState {
         };
         out.push_str(&self.rule(BOT_LEFT, BOT_RIGHT, &"─".repeat(inner)));
         out.push('\n');
-        out.push_str(&format!("  {GREEN}●{RESET}=active  {DIM}○{RESET}=inactive  Status: {}\n", status));
+        out.push_str(&format!(
+            "  {GREEN}●{RESET}=active  {DIM}○{RESET}=inactive  Status: {}\n",
+            status
+        ));
 
         out
     }
@@ -190,10 +211,14 @@ fn inner_pad(s: &str, target_width: usize) -> String {
                 while let Some(&next) = chars.peek() {
                     let ch = chars.next().unwrap();
                     result.push(ch);
-                    if next == 'm' { break; }
+                    if next == 'm' {
+                        break;
+                    }
                 }
             } else {
-                if count >= target_width { break; }
+                if count >= target_width {
+                    break;
+                }
                 result.push(c);
                 count += 1;
             }
@@ -226,13 +251,33 @@ fn visual_width(s: &str) -> usize {
 
 fn modifier_string(mod_byte: u8) -> String {
     let mut parts = Vec::new();
-    if mod_byte & 0x01 != 0 { parts.push("⌃"); } // Ctrl
-    if mod_byte & 0x02 != 0 { parts.push("⇧"); } // Shift
-    if mod_byte & 0x04 != 0 { parts.push("⌥"); } // Option/Alt
-    if mod_byte & 0x08 != 0 { parts.push("⌘"); } // Cmd
-    if mod_byte & 0x10 != 0 { parts.push("⌃R"); }
-    if mod_byte & 0x20 != 0 { parts.push("⇧R"); }
-    if mod_byte & 0x40 != 0 { parts.push("⌥R"); }
-    if mod_byte & 0x80 != 0 { parts.push("⌘R"); }
-    if parts.is_empty() { "—".into() } else { parts.join(" ") }
+    if mod_byte & 0x01 != 0 {
+        parts.push("⌃");
+    } // Ctrl
+    if mod_byte & 0x02 != 0 {
+        parts.push("⇧");
+    } // Shift
+    if mod_byte & 0x04 != 0 {
+        parts.push("⌥");
+    } // Option/Alt
+    if mod_byte & 0x08 != 0 {
+        parts.push("⌘");
+    } // Cmd
+    if mod_byte & 0x10 != 0 {
+        parts.push("⌃R");
+    }
+    if mod_byte & 0x20 != 0 {
+        parts.push("⇧R");
+    }
+    if mod_byte & 0x40 != 0 {
+        parts.push("⌥R");
+    }
+    if mod_byte & 0x80 != 0 {
+        parts.push("⌘R");
+    }
+    if parts.is_empty() {
+        "—".into()
+    } else {
+        parts.join(" ")
+    }
 }

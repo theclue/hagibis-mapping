@@ -12,7 +12,9 @@ pub struct ConsumerHandler {
 }
 
 impl ConsumerHandler {
-    pub fn new() -> Self { Self { last: 0 } }
+    pub fn new() -> Self {
+        Self { last: 0 }
+    }
 
     pub fn handle(
         &mut self,
@@ -23,11 +25,7 @@ impl ConsumerHandler {
         let curr = report.bits.0;
         let prev = self.last;
 
-        log_debug!(
-            "consumer",
-            "bits prev=0x{:02X} curr=0x{:02X}",
-            prev, curr
-        );
+        log_debug!("consumer", "bits prev=0x{:02X} curr=0x{:02X}", prev, curr);
 
         // Vol+ (0x01) — absolute, held while turning
         if Self::edge(prev, curr, 0x01) {
@@ -79,7 +77,10 @@ mod tests {
     use crate::hid::keycode::ConsumerBits;
 
     fn media(key_type: u8) -> TargetEvent {
-        TargetEvent::MediaKey { key_type, label: "".into() }
+        TargetEvent::MediaKey {
+            key_type,
+            label: "".into(),
+        }
     }
 
     fn mapping(
@@ -101,7 +102,9 @@ mod tests {
     }
 
     fn report(bits: u8) -> ConsumerReport {
-        ConsumerReport { bits: ConsumerBits(bits) }
+        ConsumerReport {
+            bits: ConsumerBits(bits),
+        }
     }
 
     #[test]
@@ -137,7 +140,9 @@ mod tests {
         );
         let mut handler = ConsumerHandler::new();
 
-        handler.handle(&report(0x01 | 0x02 | 0x04 | 0x40), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(0x01 | 0x02 | 0x04 | 0x40), &mapping, &injector)
+            .unwrap();
 
         let mut calls = injector.calls();
         calls.sort_by_key(|c| match c {

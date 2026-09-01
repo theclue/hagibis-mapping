@@ -19,11 +19,11 @@ pub fn parse(data: &[u8], report_id: u32, _report_len: usize) -> Report {
             if data.len() >= 2 {
                 let b = data[1];
                 Report::MediaKeys(MediaKeysReport {
-                    play:         b & 0x01 != 0,
+                    play: b & 0x01 != 0,
                     fast_forward: b & 0x02 != 0,
-                    rewind:       b & 0x04 != 0,
-                    next_track:   b & 0x08 != 0,
-                    prev_track:   b & 0x10 != 0,
+                    rewind: b & 0x04 != 0,
+                    next_track: b & 0x08 != 0,
+                    prev_track: b & 0x10 != 0,
                 })
             } else {
                 Report::Unknown
@@ -256,7 +256,10 @@ mod tests {
             parse(&[0x01, 0x00, 0x00, 0x00], 0, 999),
             Report::Consumer(_)
         ));
-        assert!(matches!(parse(&[0x01, 0x00, 0x00, 0x00, 0x00], 0, 999), Report::Consumer(_)));
+        assert!(matches!(
+            parse(&[0x01, 0x00, 0x00, 0x00, 0x00], 0, 999),
+            Report::Consumer(_)
+        ));
         assert_eq!(parse(&[0x01, 0x00, 0x00], 0, 999), Report::Unknown);
     }
 }

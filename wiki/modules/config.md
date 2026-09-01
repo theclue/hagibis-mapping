@@ -8,7 +8,7 @@ source_files:
   - "src/config/defaults.rs"
   - "src/config/manager.rs"
 created: "2026-06-25"
-last_updated: "2026-06-30"
+last_updated: "2026-09-02"
 ---
 
 # Configuration System
@@ -47,7 +47,9 @@ pub struct Config {
 }
 ```
 
-- **`device`** — which USB HID devices/interfaces to seize (whitelist-only).
+- **`device`** — which USB HID interfaces may be discovered and, only when
+  complete and Pinned, offered to the daemon for location/product-constrained
+  seize (whitelist-only).
 - **`default`** — complete fallback mapping for all 8 hub controls.
 - **`profiles`** — ordered list of per-application overrides; missing fields inherit from `default`.
 - **`logging`** — log level selection.
@@ -70,6 +72,13 @@ pub struct DeviceMatch {
 ```
 
 `DeviceMatch` provides `vendor_id_u16()` and `product_id_u16()` helpers that parse hex strings into `u16`.
+
+Identity trust is explicit: Pending and Legacy entries are observation-only;
+they do not autopin, dispatch, or normally seize. The CLI discovery workflow
+pins or blocks one observed interface using a session-bound, single-use lease
+token. Only complete Pinned entries, including the authoritative location and
+product fields (and optional serial), enter runtime seizure. Serial-less
+devices retain residual spoofing risk.
 
 ### ButtonMappingSet
 

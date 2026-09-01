@@ -43,9 +43,7 @@ pub trait Injector {
     /// `button`: 1 = left, 2 = right, 3 = middle.
     /// If `x` and `y` are `Some`, the cursor is moved to that absolute
     /// position first.
-    fn inject_mouse_click(
-        &self, button: u8, x: Option<f64>, y: Option<f64>,
-    ) -> Result<(), Error>;
+    fn inject_mouse_click(&self, button: u8, x: Option<f64>, y: Option<f64>) -> Result<(), Error>;
 
     /// Scroll the mouse wheel.
     ///

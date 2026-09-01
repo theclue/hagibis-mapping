@@ -43,9 +43,18 @@ mod tests {
 
     #[test]
     fn keyboard_report_eq() {
-        let a = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x0F)] };
-        let b = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x0F)] };
-        let c = KeyboardReport { modifier: 0, keycodes: vec![KeyCode(0x14)] };
+        let a = KeyboardReport {
+            modifier: 0,
+            keycodes: vec![KeyCode(0x0F)],
+        };
+        let b = KeyboardReport {
+            modifier: 0,
+            keycodes: vec![KeyCode(0x0F)],
+        };
+        let c = KeyboardReport {
+            modifier: 0,
+            keycodes: vec![KeyCode(0x14)],
+        };
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -53,12 +62,20 @@ mod tests {
     #[test]
     fn consumer_report_eq() {
         assert_eq!(
-            ConsumerReport { bits: ConsumerBits(0x01) },
-            ConsumerReport { bits: ConsumerBits(0x01) }
+            ConsumerReport {
+                bits: ConsumerBits(0x01)
+            },
+            ConsumerReport {
+                bits: ConsumerBits(0x01)
+            }
         );
         assert_ne!(
-            ConsumerReport { bits: ConsumerBits(0x01) },
-            ConsumerReport { bits: ConsumerBits(0x02) }
+            ConsumerReport {
+                bits: ConsumerBits(0x01)
+            },
+            ConsumerReport {
+                bits: ConsumerBits(0x02)
+            }
         );
     }
 
@@ -74,9 +91,18 @@ mod tests {
 
     #[test]
     fn media_keys_report_eq() {
-        let a = MediaKeysReport { play: true, ..Default::default() };
-        let b = MediaKeysReport { play: true, ..Default::default() };
-        let c = MediaKeysReport { play: false, ..Default::default() };
+        let a = MediaKeysReport {
+            play: true,
+            ..Default::default()
+        };
+        let b = MediaKeysReport {
+            play: true,
+            ..Default::default()
+        };
+        let c = MediaKeysReport {
+            play: false,
+            ..Default::default()
+        };
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -87,8 +113,13 @@ mod tests {
         assert_eq!(Report::Unknown, Report::Unknown);
         assert_ne!(Report::Vendor, Report::Unknown);
 
-        let kb = Report::Keyboard(KeyboardReport { modifier: 0, keycodes: vec![] });
-        let cons = Report::Consumer(ConsumerReport { bits: ConsumerBits(0x01) });
+        let kb = Report::Keyboard(KeyboardReport {
+            modifier: 0,
+            keycodes: vec![],
+        });
+        let cons = Report::Consumer(ConsumerReport {
+            bits: ConsumerBits(0x01),
+        });
         assert_ne!(kb, cons);
     }
 }

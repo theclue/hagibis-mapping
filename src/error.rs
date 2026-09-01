@@ -16,17 +16,19 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Seize(msg)  => write!(f, "seize error: {}", msg),
+            Error::Seize(msg) => write!(f, "seize error: {}", msg),
             Error::Inject(msg) => write!(f, "inject error: {}", msg),
             Error::Config(msg) => write!(f, "config error: {}", msg),
-            Error::Io(e)       => write!(f, "io error: {}", e),
-            Error::Other(msg)  => write!(f, "{}", msg),
+            Error::Io(e) => write!(f, "io error: {}", e),
+            Error::Other(msg) => write!(f, "{}", msg),
         }
     }
 }
 
 impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self { Error::Io(e) }
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
 }
 
 #[cfg(test)]

@@ -36,7 +36,12 @@ impl Dispatcher {
 
         match report {
             Report::Keyboard(kb) => {
-                log_debug!("dispatch", "keyboard mod=0x{:02X} keys={:?}", kb.modifier, kb.keycodes);
+                log_debug!(
+                    "dispatch",
+                    "keyboard mod=0x{:02X} keys={:?}",
+                    kb.modifier,
+                    kb.keycodes
+                );
                 self.keyboard.handle(kb, &mapping, injector)?
             }
             Report::Consumer(c) => {
@@ -47,7 +52,11 @@ impl Dispatcher {
                 log_debug!(
                     "dispatch",
                     "media keys play={} ff={} rw={} next={} prev={}",
-                    mk.play, mk.fast_forward, mk.rewind, mk.next_track, mk.prev_track
+                    mk.play,
+                    mk.fast_forward,
+                    mk.rewind,
+                    mk.next_track,
+                    mk.prev_track
                 );
                 // Interface 2 media keys (report ID 0x52) — treat the play
                 // flag like the consumer 0x40 play/pause bit: fire the
@@ -68,22 +77,28 @@ impl Dispatcher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{ButtonMappingSet, TargetEvent};
     use crate::config::types::{DeviceConfig, LoggingConfig};
+    use crate::config::{ButtonMappingSet, TargetEvent};
     use crate::engine::test_util::{Call, MockInjector};
-    use crate::hid::keycode::ConsumerBits;
     use crate::hid::KeyCode;
+    use crate::hid::keycode::ConsumerBits;
 
     fn media(key_type: u8) -> TargetEvent {
-        TargetEvent::MediaKey { key_type, label: "".into() }
+        TargetEvent::MediaKey {
+            key_type,
+            label: "".into(),
+        }
     }
 
     fn config_with_default(default: ButtonMappingSet) -> Config {
         Config {
+            schema_version: Config::CURRENT_SCHEMA_VERSION,
             device: DeviceConfig { seize: vec![] },
             default,
             profiles: vec![],
-            logging: LoggingConfig { loglevel: "info".into() },
+            logging: LoggingConfig {
+                loglevel: "info".into(),
+            },
             allow_destructive: false,
         }
     }
@@ -106,7 +121,9 @@ mod tests {
             modifier: 0,
             keycodes: vec![KeyCode::BTN_TOP_LEFT],
         });
-        dispatcher.dispatch(&report, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&report, &config, None, &injector)
+            .unwrap();
 
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 0 }]);
     }
@@ -122,7 +139,9 @@ mod tests {
         let report = Report::Consumer(crate::hid::ConsumerReport {
             bits: ConsumerBits(0x01),
         });
-        dispatcher.dispatch(&report, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&report, &config, None, &injector)
+            .unwrap();
 
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 0 }]);
     }
@@ -135,22 +154,36 @@ mod tests {
         }));
         let mut dispatcher = Dispatcher::new();
 
-        let play = Report::MediaKeys(MediaKeysReport { play: true, ..Default::default() });
-        let release = Report::MediaKeys(MediaKeysReport { play: false, ..Default::default() });
+        let play = Report::MediaKeys(MediaKeysReport {
+            play: true,
+            ..Default::default()
+        });
+        let release = Report::MediaKeys(MediaKeysReport {
+            play: false,
+            ..Default::default()
+        });
 
-        dispatcher.dispatch(&play, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&play, &config, None, &injector)
+            .unwrap();
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 16 }]);
 
         // Held play flag → no re-fire.
-        dispatcher.dispatch(&play, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&play, &config, None, &injector)
+            .unwrap();
         assert_eq!(injector.calls().len(), 1);
 
         // Released.
-        dispatcher.dispatch(&release, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&release, &config, None, &injector)
+            .unwrap();
         assert_eq!(injector.calls().len(), 1);
 
         // Pressed again → fires again.
-        dispatcher.dispatch(&play, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&play, &config, None, &injector)
+            .unwrap();
         assert_eq!(injector.calls().len(), 2);
     }
 
@@ -160,8 +193,12 @@ mod tests {
         let config = config_with_default(ButtonMappingSet::default());
         let mut dispatcher = Dispatcher::new();
 
-        dispatcher.dispatch(&Report::Vendor, &config, None, &injector).unwrap();
-        dispatcher.dispatch(&Report::Unknown, &config, None, &injector).unwrap();
+        dispatcher
+            .dispatch(&Report::Vendor, &config, None, &injector)
+            .unwrap();
+        dispatcher
+            .dispatch(&Report::Unknown, &config, None, &injector)
+            .unwrap();
 
         assert!(injector.calls().is_empty());
     }
@@ -175,7 +212,10 @@ mod tests {
         }));
         let mut dispatcher = Dispatcher::new();
 
-        let play = Report::MediaKeys(MediaKeysReport { play: true, ..Default::default() });
+        let play = Report::MediaKeys(MediaKeysReport {
+            play: true,
+            ..Default::default()
+        });
         let result = dispatcher.dispatch(&play, &config, None, &injector);
 
         assert!(result.is_err());

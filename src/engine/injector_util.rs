@@ -1,5 +1,5 @@
 use crate::backend::Injector;
-use crate::config::{combo, TargetEvent};
+use crate::config::{TargetEvent, combo};
 use crate::error::Error;
 use crate::log_debug;
 
@@ -39,14 +39,17 @@ pub fn fire(event: &TargetEvent, injector: &dyn Injector) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::combo::parse_combo;
     use crate::config::TargetEvent;
+    use crate::config::combo::parse_combo;
     use crate::engine::test_util::{Call, MockInjector};
 
     #[test]
     fn fire_keyboard_single_key_presses_and_releases() {
         let injector = MockInjector::new();
-        let event = TargetEvent::Keyboard { binding: "A".into(), label: "".into() };
+        let event = TargetEvent::Keyboard {
+            binding: "A".into(),
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
         let vk = parse_combo("A").unwrap().vk;
@@ -59,7 +62,10 @@ mod tests {
     #[test]
     fn fire_keyboard_combo_uses_inject_key_combo() {
         let injector = MockInjector::new();
-        let event = TargetEvent::Keyboard { binding: "Ctrl+Q".into(), label: "".into() };
+        let event = TargetEvent::Keyboard {
+            binding: "Ctrl+Q".into(),
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
         let vk = parse_combo("Ctrl+Q").unwrap().vk;
@@ -69,7 +75,10 @@ mod tests {
     #[test]
     fn fire_media_key() {
         let injector = MockInjector::new();
-        let event = TargetEvent::MediaKey { key_type: 16, label: "".into() };
+        let event = TargetEvent::MediaKey {
+            key_type: 16,
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 16 }]);
@@ -78,19 +87,36 @@ mod tests {
     #[test]
     fn fire_system_event() {
         let injector = MockInjector::new();
-        let event = TargetEvent::SystemEvent { subtype: 11, data: 0, label: "".into() };
+        let event = TargetEvent::SystemEvent {
+            subtype: 11,
+            data: 0,
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
-        assert_eq!(injector.calls(), vec![Call::System { subtype: 11, data: 0 }]);
+        assert_eq!(
+            injector.calls(),
+            vec![Call::System {
+                subtype: 11,
+                data: 0
+            }]
+        );
     }
 
     #[test]
     fn fire_mouse_move() {
         let injector = MockInjector::new();
-        let event = TargetEvent::MouseMove { dx: 10.0, dy: -5.0, label: "".into() };
+        let event = TargetEvent::MouseMove {
+            dx: 10.0,
+            dy: -5.0,
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
-        assert_eq!(injector.calls(), vec![Call::MouseMove { dx: 10.0, dy: -5.0 }]);
+        assert_eq!(
+            injector.calls(),
+            vec![Call::MouseMove { dx: 10.0, dy: -5.0 }]
+        );
     }
 
     #[test]
@@ -106,23 +132,37 @@ mod tests {
 
         assert_eq!(
             injector.calls(),
-            vec![Call::MouseClick { button: 1, x: Some(200.0), y: Some(300.0) }]
+            vec![Call::MouseClick {
+                button: 1,
+                x: Some(200.0),
+                y: Some(300.0)
+            }]
         );
     }
 
     #[test]
     fn fire_mouse_scroll() {
         let injector = MockInjector::new();
-        let event = TargetEvent::MouseScroll { dx: 0.0, dy: 3.0, label: "".into() };
+        let event = TargetEvent::MouseScroll {
+            dx: 0.0,
+            dy: 3.0,
+            label: "".into(),
+        };
         fire(&event, &injector).unwrap();
 
-        assert_eq!(injector.calls(), vec![Call::MouseScroll { dx: 0.0, dy: 3.0 }]);
+        assert_eq!(
+            injector.calls(),
+            vec![Call::MouseScroll { dx: 0.0, dy: 3.0 }]
+        );
     }
 
     #[test]
     fn fire_invalid_binding_returns_config_error() {
         let injector = MockInjector::new();
-        let event = TargetEvent::Keyboard { binding: "BogusKey".into(), label: "".into() };
+        let event = TargetEvent::Keyboard {
+            binding: "BogusKey".into(),
+            label: "".into(),
+        };
         let result = fire(&event, &injector);
 
         assert!(matches!(result, Err(Error::Config(_))));

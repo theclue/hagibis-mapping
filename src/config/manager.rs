@@ -1,10 +1,49 @@
 use std::io::Read;
 use std::path::Path;
 
+/// Validate every existing component of a config directory without following symlinks.
+/// System-owned, non-writable ancestors are trusted; user-controlled components must
+/// belong to the effective user and never be group/world writable.
+#[cfg(unix)]
+pub fn validate_secure_directory(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let uid = unsafe { libc::geteuid() } as u32;
+    let mut current = std::path::PathBuf::new();
+    for component in path.components() {
+        current.push(component);
+        let meta = std::fs::symlink_metadata(&current)?;
+        let trusted_sticky_root = meta.uid() == 0 && meta.mode() & 0o1000 != 0;
+        let system_tmp_alias = meta.uid() == 0
+            && meta.mode() & 0o022 == 0
+            && (current == Path::new("/tmp") || current == Path::new("/var"));
+        if !meta.is_dir()
+            || (meta.file_type().is_symlink() && !system_tmp_alias)
+            || (meta.mode() & 0o022 != 0 && !trusted_sticky_root)
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config directory tree is unsafe",
+            ));
+        }
+        if meta.uid() != uid && meta.uid() != 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "config directory has foreign owner",
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(unix))]
+pub fn validate_secure_directory(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
 use crate::error::Error;
 
 use super::defaults;
-use super::types::Config;
+use super::types::{Config, migrate};
 
 /// Reject a config file that is writable by group or others.
 ///
@@ -37,8 +76,12 @@ fn is_safe_file(file: &std::fs::File) -> bool {
             // file owned by the invoking (real) user — the privileged engine
             // is commonly launched with sudo while the config lives in the
             // console user's home directory.
-            unsafe extern "C" { fn geteuid() -> u32; }
-            unsafe extern "C" { fn getuid() -> u32; }
+            unsafe extern "C" {
+                fn geteuid() -> u32;
+            }
+            unsafe extern "C" {
+                fn getuid() -> u32;
+            }
             let euid = unsafe { geteuid() };
             let uid = meta.uid();
             if uid != euid && !(euid == 0 && uid == unsafe { getuid() }) {
@@ -52,7 +95,9 @@ fn is_safe_file(file: &std::fs::File) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_safe_file(_file: &std::fs::File) -> bool { true }
+fn is_safe_file(_file: &std::fs::File) -> bool {
+    true
+}
 
 /// Acquire an advisory exclusive lock on the config directory.
 ///
@@ -70,10 +115,7 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
     let dir_file = std::fs::File::open(dir)?;
     use std::os::fd::AsRawFd;
     let fd = dir_file.as_raw_fd();
-    unsafe extern "C" { fn flock(fd: i32, operation: i32) -> i32; }
-    const LOCK_EX: i32 = 0x02;
-    const LOCK_NB: i32 = 0x04;
-    if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == -1 {
+    if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == -1 {
         return Err(std::io::Error::last_os_error());
     }
     Ok(dir_file)
@@ -83,7 +125,10 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
 /// is held purely as a RAII guard; no locking semantics are implied.
 #[cfg(not(unix))]
 fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
-    std::fs::OpenOptions::new().read(true).create(true).open(path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .create(true)
+        .open(path)
 }
 
 /// Open the config file for reading.
@@ -94,7 +139,10 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
 fn open_config_read(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
     const O_NOFOLLOW: i32 = 0x0100;
-    std::fs::OpenOptions::new().read(true).custom_flags(O_NOFOLLOW).open(path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_NOFOLLOW)
+        .open(path)
 }
 
 #[cfg(not(unix))]
@@ -118,7 +166,10 @@ pub fn load_or_default(path: &Path) -> Config {
         Ok(l) => Some(l),
         Err(_) => {
             eprintln!("another override-hub instance is running — using built-in defaults");
-            crate::logging::warn_log("config", "directory lock held by another instance, using defaults");
+            crate::logging::warn_log(
+                "config",
+                "directory lock held by another instance, using defaults",
+            );
             return default_config();
         }
     };
@@ -130,7 +181,8 @@ pub fn load_or_default(path: &Path) -> Config {
                 eprintln!(
                     "SECURITY: config file {} is group/world-writable — refusing to load it. \
                      Run: chmod 600 {}",
-                    path.display(), path.display()
+                    path.display(),
+                    path.display()
                 );
                 crate::logging::error_log("config", "refusing group/world-writable config");
                 // Fall back to built-in defaults WITHOUT reading the untrusted
@@ -141,7 +193,12 @@ pub fn load_or_default(path: &Path) -> Config {
             let mut content = String::new();
             match file.read_to_string(&mut content) {
                 Ok(_) => match toml::from_str::<Config>(&content) {
-                    Ok(cfg) => return cfg,
+                    // Up-schema legacy configs (identity blocks etc.) on read;
+                    // the file on disk is left untouched until an explicit save.
+                    Ok(cfg) => match migrate(cfg) {
+                        Ok(cfg) => return cfg,
+                        Err(e) => eprintln!("config migration error ({}), regenerating", e),
+                    },
                     Err(e) => eprintln!("config parse error ({}), regenerating", e),
                 },
                 Err(e) => eprintln!("config read error ({}), regenerating", e),
@@ -160,7 +217,10 @@ pub fn load_or_default(path: &Path) -> Config {
     if let Err(e) = write_config_file(path, &raw) {
         // Silently skip — we already have the parsed defaults in memory; the
         // file just remains absent until the user creates it manually.
-        eprintln!("failed to write default config ({}), using built-in defaults", e);
+        eprintln!(
+            "failed to write default config ({}), using built-in defaults",
+            e
+        );
     } else {
         eprintln!("default config written to {}", path.display());
     }
@@ -170,9 +230,12 @@ pub fn load_or_default(path: &Path) -> Config {
 
 /// Write `config` to `path` as TOML (used by GUI/config reload).
 pub fn save(config: &Config, path: &Path) -> Result<(), Error> {
+    config.validate().map_err(Error::Config)?;
     let _lock = lock_config_dir(path).map_err(|e| {
-        Error::Io(std::io::Error::new(std::io::ErrorKind::WouldBlock,
-            format!("another override-hub instance is running: {}", e)))
+        Error::Io(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            format!("another override-hub instance is running: {}", e),
+        ))
     })?;
     let toml_str = toml::to_string_pretty(config).map_err(|e| Error::Config(e.to_string()))?;
     // `write_config_file` opens with O_NOFOLLOW on unix — symlink-safe.
@@ -217,7 +280,9 @@ fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
         // fchmod on the open fd — no path-based TOCTOU.
         // Declared inline to avoid pulling in the libc crate.
         let fd = file.as_raw_fd();
-        unsafe extern "C" { fn fchmod(filedes: i32, mode: u16) -> i32; }
+        unsafe extern "C" {
+            fn fchmod(filedes: i32, mode: u16) -> i32;
+        }
         if unsafe { fchmod(fd, 0o600) } == -1 {
             return Err(std::io::Error::last_os_error());
         }
@@ -289,6 +354,81 @@ mod tests {
 
         let loaded = load_or_default(&path);
         assert_eq!(loaded.logging.loglevel, "warn");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Schema migration on load ─────────────────────────────────────────
+
+    #[test]
+    fn load_migrates_legacy_config_without_rewriting_file() {
+        use crate::config::types::Trust;
+
+        let dir = std::env::temp_dir().join("override-hub-test-migrate");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        // Pre-identity config: seize entries with no identity block.
+        let legacy = r#"
+[device]
+[[device.seize]]
+vendor_id = "0x05AC"
+product_id = "0x029C"
+usage_page = 1
+usage = 6
+
+[default]
+"#;
+        std::fs::write(&path, legacy).unwrap();
+
+        let config = load_or_default(&path);
+        let ident = config.device.seize[0]
+            .identity
+            .as_ref()
+            .expect("load must migrate");
+        assert_eq!(ident.trust, Trust::Pending);
+        assert_eq!(ident.serial, None);
+
+        // Migration must NOT rewrite the file behind the user's back.
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), legacy);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_persists_migrated_identity() {
+        use crate::config::types::Trust;
+
+        let dir = std::env::temp_dir().join("override-hub-test-migrate-save");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+
+        std::fs::write(
+            &path,
+            r#"[device]
+[[device.seize]]
+vendor_id = "0x05AC"
+product_id = "0x029C"
+
+[default]
+"#,
+        )
+        .unwrap();
+        let config = load_or_default(&path);
+        save(&config, &path).unwrap();
+
+        // Explicit save writes the identity block — still valid for reload.
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            content.contains("identity"),
+            "saved file should contain identity:\n{}",
+            content
+        );
+        let reloaded = load_or_default(&path);
+        assert_eq!(
+            reloaded.device.seize[0].identity.as_ref().unwrap().trust,
+            Trust::Pending
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -395,7 +535,10 @@ mod tests {
         }
 
         // The original directory must still exist (original state preserved).
-        assert!(path.is_dir(), "original path must be intact after failed write");
+        assert!(
+            path.is_dir(),
+            "original path must be intact after failed write"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -419,7 +562,8 @@ mod tests {
         let meta = std::fs::metadata(&path).unwrap();
         let mode = meta.permissions().mode();
         assert_eq!(
-            mode & 0o777, 0o600,
+            mode & 0o777,
+            0o600,
             "config file should be mode 0600, got {:o}",
             mode & 0o777
         );
@@ -561,7 +705,10 @@ mod tests {
 
         // The invalid file is regenerated with the documented defaults.
         let regenerated = std::fs::read_to_string(&path).unwrap();
-        assert!(regenerated.contains("[default]"), "config should be regenerated with defaults");
+        assert!(
+            regenerated.contains("[default]"),
+            "config should be regenerated with defaults"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

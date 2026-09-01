@@ -26,6 +26,11 @@ jobs:
       - name: Build
         run: cargo build
 
+      # Explicit bins check: hagibis-daemon + hagibis-agent + CLI are what
+      # make dist ships (cargo build --release --bins) — fail loudly here.
+      - name: Build bins
+        run: cargo build --bins
+
       - name: Test
         run: cargo test
 

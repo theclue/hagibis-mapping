@@ -5,7 +5,9 @@ use super::ffi;
 pub struct Win32Focus;
 
 impl Win32Focus {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 }
 
 impl FocusQuery for Win32Focus {
@@ -21,18 +23,15 @@ impl FocusQuery for Win32Focus {
             return None;
         }
 
-        let process = unsafe {
-            ffi::OpenProcess(ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid)
-        };
+        let process = unsafe { ffi::OpenProcess(ffi::PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
         if process.is_null() {
             return None;
         }
 
         let mut buf = [0u16; 260]; // MAX_PATH WCHAR
         let mut size: u32 = buf.len() as u32;
-        let ok = unsafe {
-            ffi::QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size)
-        };
+        let ok =
+            unsafe { ffi::QueryFullProcessImageNameW(process, 0, buf.as_mut_ptr(), &mut size) };
         unsafe { ffi::CloseHandle(process) };
 
         if ok != 0 && size > 0 {

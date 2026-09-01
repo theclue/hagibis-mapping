@@ -15,7 +15,11 @@ pub struct KeyboardHandler {
 }
 
 impl KeyboardHandler {
-    pub fn new() -> Self { Self { pressed: HashSet::new() } }
+    pub fn new() -> Self {
+        Self {
+            pressed: HashSet::new(),
+        }
+    }
 
     pub fn handle(
         &mut self,
@@ -28,7 +32,9 @@ impl KeyboardHandler {
         log_debug!(
             "keyboard",
             "mod=0x{:02X} prev={:?} now={:?}",
-            report.modifier, self.pressed, new_keys
+            report.modifier,
+            self.pressed,
+            new_keys
         );
 
         for kc in new_keys.difference(&self.pressed) {
@@ -52,7 +58,10 @@ mod tests {
     use crate::hid::KeyCode;
 
     fn media(key_type: u8) -> TargetEvent {
-        TargetEvent::MediaKey { key_type, label: "".into() }
+        TargetEvent::MediaKey {
+            key_type,
+            label: "".into(),
+        }
     }
 
     fn mapping() -> ButtonMappingSet {
@@ -69,7 +78,10 @@ mod tests {
     }
 
     fn report(keycodes: &[KeyCode]) -> KeyboardReport {
-        KeyboardReport { modifier: 0, keycodes: keycodes.to_vec() }
+        KeyboardReport {
+            modifier: 0,
+            keycodes: keycodes.to_vec(),
+        }
     }
 
     #[test]
@@ -78,11 +90,15 @@ mod tests {
         let mapping = mapping();
         let mut handler = KeyboardHandler::new();
 
-        handler.handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector)
+            .unwrap();
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 0 }]);
 
         // Hold: same key still reported → no re-fire.
-        handler.handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector)
+            .unwrap();
         assert_eq!(injector.calls().len(), 1);
     }
 
@@ -92,7 +108,9 @@ mod tests {
         let mapping = mapping();
         let mut handler = KeyboardHandler::new();
 
-        handler.handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector)
+            .unwrap();
         assert_eq!(injector.calls().len(), 1);
 
         // Key-up: empty keycode set.
@@ -107,17 +125,23 @@ mod tests {
         let mut handler = KeyboardHandler::new();
 
         // Press the top-left button.
-        handler.handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(&[KeyCode::BTN_TOP_LEFT]), &mapping, &injector)
+            .unwrap();
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 0 }]);
 
         // While holding top-left, also press top-left-hold: only the new key fires.
         handler
-            .handle(&report(&[KeyCode::BTN_TOP_LEFT, KeyCode::BTN_TOP_LEFT_HOLD]), &mapping, &injector)
+            .handle(
+                &report(&[KeyCode::BTN_TOP_LEFT, KeyCode::BTN_TOP_LEFT_HOLD]),
+                &mapping,
+                &injector,
+            )
             .unwrap();
-        assert_eq!(injector.calls(), vec![
-            Call::Media { key_type: 0 },
-            Call::Media { key_type: 1 },
-        ]);
+        assert_eq!(
+            injector.calls(),
+            vec![Call::Media { key_type: 0 }, Call::Media { key_type: 1 },]
+        );
     }
 
     #[test]
@@ -126,7 +150,9 @@ mod tests {
         let mapping = mapping();
         let mut handler = KeyboardHandler::new();
 
-        handler.handle(&report(&[KeyCode(0x99)]), &mapping, &injector).unwrap();
+        handler
+            .handle(&report(&[KeyCode(0x99)]), &mapping, &injector)
+            .unwrap();
         assert!(injector.calls().is_empty());
     }
 }

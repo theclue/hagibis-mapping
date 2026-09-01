@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- DEVELOPMENT FALLBACK ONLY. Never register this with SMAppService.
+     It shares the Mach service with the normal plist; load it exclusively. -->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.gabrielebaldassarre.override-hub.daemon.dev</string>
+    <key>MachServices</key>
+    <dict>
+        <key>com.gabrielebaldassarre.override-hub.daemon</key>
+        <true/>
+    </dict>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/HagibisMapping.app/Contents/Helpers/hagibis-daemon</string>
+        <string>--allow-unsigned-development-agent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/var/log/override-hub/daemon.out.log</string>
+    <key>StandardErrorPath</key>
+    <string>/var/log/override-hub/daemon.err.log</string>
+</dict>
+</plist>

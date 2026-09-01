@@ -22,10 +22,10 @@ impl ConfigKeyMapper {
     /// Map a hub keyboard [`KeyCode`] to its target event.
     pub fn map_keycode<'a>(kc: KeyCode, mapping: &'a ButtonMappingSet) -> Option<&'a TargetEvent> {
         match kc {
-            KeyCode::BTN_BOTTOM_RIGHT      => mapping.button_bottom_right.as_ref(),
+            KeyCode::BTN_BOTTOM_RIGHT => mapping.button_bottom_right.as_ref(),
             KeyCode::BTN_BOTTOM_RIGHT_HOLD => mapping.button_bottom_right_hold.as_ref(),
-            KeyCode::BTN_TOP_LEFT          => mapping.button_top_left.as_ref(),
-            KeyCode::BTN_TOP_LEFT_HOLD     => mapping.button_top_left_hold.as_ref(),
+            KeyCode::BTN_TOP_LEFT => mapping.button_top_left.as_ref(),
+            KeyCode::BTN_TOP_LEFT_HOLD => mapping.button_top_left_hold.as_ref(),
             _ => None,
         }
     }
@@ -34,10 +34,13 @@ impl ConfigKeyMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::types::{ButtonMappingSet, Config, DeviceConfig, LoggingConfig, Profile, TargetEvent};
+    use crate::config::types::{
+        ButtonMappingSet, Config, DeviceConfig, LoggingConfig, Profile, TargetEvent,
+    };
 
     fn test_config() -> Config {
         Config {
+            schema_version: Config::CURRENT_SCHEMA_VERSION,
             device: DeviceConfig { seize: vec![] },
             default: ButtonMappingSet {
                 button_top_left: Some(TargetEvent::Keyboard {
@@ -62,7 +65,9 @@ mod tests {
                 knob_click: None,
             },
             profiles: vec![],
-            logging: LoggingConfig { loglevel: "info".into() },
+            logging: LoggingConfig {
+                loglevel: "info".into(),
+            },
             allow_destructive: false,
         }
     }

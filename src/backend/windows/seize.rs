@@ -1,13 +1,14 @@
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::backend::traits::seize::HIDBackend;
 use crate::error::Error;
-use crate::hid::parser::parse;
 use crate::hid::Report;
+use crate::hid::parser::parse;
 
 use super::ffi;
+use super::identity;
 
 /// Windows seizure via RawInput — intercepts the hub's HID reports before
 /// they become legacy keyboard messages, blocking originals from reaching
@@ -30,6 +31,10 @@ pub struct WinHIDManager {
     hook_handle: ffi::HHOOK,
     /// Device notification handle for WM_DEVICECHANGE, or null.
     dev_notify_handle: ffi::HANDLE,
+    /// Container/instance identity of the seized hub (best effort, filled in
+    /// `seize()` — see `identity` module).
+    hub_identity: identity::DeviceIdentity,
+    suppression_identity: Option<identity::PinnedIdentity>,
 }
 
 impl WinHIDManager {
@@ -42,7 +47,14 @@ impl WinHIDManager {
             device_present: Arc::new(AtomicBool::new(false)),
             hook_handle: 0,
             dev_notify_handle: std::ptr::null_mut(),
+            hub_identity: identity::DeviceIdentity::default(),
+            suppression_identity: None,
         }
+    }
+
+    /// Device identity recorded at the last successful `seize()`.
+    pub fn device_identity(&self) -> &identity::DeviceIdentity {
+        &self.hub_identity
     }
 }
 
@@ -69,11 +81,151 @@ static G_REPORTS: Mutex<Option<Arc<Mutex<VecDeque<Report>>>>> = Mutex::new(None)
 /// borrowing the WinHIDManager (which lives on the stack of another thread).
 static G_DEVICE_PRESENT: Mutex<Option<Arc<AtomicBool>>> = Mutex::new(None);
 
+static G_SUPPRESSION_IDENTITY: Mutex<Option<identity::PinnedIdentity>> = Mutex::new(None);
+static G_CONTAINER_ID: Mutex<Option<String>> = Mutex::new(None);
+
 /// VK codes currently pressed on the hub, mapped to their last-seen instant.
 /// Populated by the wndproc when a hub keyboard report arrives; consumed by
 /// `low_level_keyboard_hook` to suppress events from reaching foreground apps.
 static G_HUB_VKCODES: LazyLock<Mutex<HashMap<u16, std::time::Instant>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
+
+// ─────────────────────────────────────────────────────────────────────────────
+// SE_SHUTDOWN_PRIVILEGE bootstrap
+//
+// Sleep/Restart/Shutdown (SetSuspendState / ExitWindowsEx) all require the
+// SeShutdownPrivilege to be ENABLED in the process token.  With the embedded
+// asInvoker manifest a non-elevated admin gets a UAC-filtered token where the
+// privilege is present-but-disabled or simply absent, so we try to enable it
+// once and cache the result — the injector converts a `false` status into an
+// explicit Error::Inject (never a silent success/failure pair).
+// ─────────────────────────────────────────────────────────────────────────────
+
+/// 0 = not yet attempted, 1 = granted, 2 = unavailable.
+static SHUTDOWN_PRIVILEGE: AtomicU8 = AtomicU8::new(0);
+
+/// Raw-input packets are small HID reports.  Keep malformed Windows-provided
+/// lengths from causing oversized allocations or pointer arithmetic.
+const MAX_RAW_INPUT_BYTES: usize = 64 * 1024;
+const MAX_HID_REPORT_BYTES: usize = 4096;
+const MAX_HID_REPORT_COUNT: usize = 256;
+
+fn hid_payload_len(size_hid: u32, count: u32, available: usize) -> Option<usize> {
+    let size_hid = size_hid as usize;
+    let count = count as usize;
+    if size_hid == 0
+        || count == 0
+        || size_hid > MAX_HID_REPORT_BYTES
+        || count > MAX_HID_REPORT_COUNT
+    {
+        return None;
+    }
+    let len = size_hid.checked_mul(count)?;
+    (len <= available).then_some(len)
+}
+
+#[cfg(test)]
+mod length_tests {
+    use super::*;
+
+    #[test]
+    fn validates_hid_payload_lengths() {
+        for (size, count, available, expected) in [
+            (0, 1, 1, None),
+            (1, 0, 1, None),
+            (MAX_HID_REPORT_BYTES as u32 + 1, 1, usize::MAX, None),
+            (1, MAX_HID_REPORT_COUNT as u32 + 1, usize::MAX, None),
+            (
+                MAX_HID_REPORT_BYTES as u32,
+                1,
+                MAX_HID_REPORT_BYTES,
+                Some(MAX_HID_REPORT_BYTES),
+            ),
+            (2, 3, 6, Some(6)),
+            (2, 3, 5, None),
+            (u32::MAX, u32::MAX, usize::MAX, None),
+        ] {
+            assert_eq!(hid_payload_len(size, count, available), expected);
+        }
+    }
+}
+
+/// Enable SeShutdownPrivilege on first call; every later call is a cheap
+/// atomic load.  Returns whether the destructive system bindings may run.
+pub fn ensure_shutdown_privilege() -> bool {
+    match SHUTDOWN_PRIVILEGE.load(Ordering::Relaxed) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let granted = unsafe { try_enable_shutdown_privilege() };
+    SHUTDOWN_PRIVILEGE.store(if granted { 1 } else { 2 }, Ordering::Relaxed);
+    if !granted {
+        crate::logging::warn_log(
+            "privilege",
+            "SeShutdownPrivilege unavailable — sleep/restart/shutdown bindings \
+             will be rejected (run the asInvoker binary elevated to grant them)",
+        );
+    }
+    granted
+}
+
+/// Open the process token, look up SeShutdownPrivilege and enable it.
+/// `AdjustTokenPrivileges` returns TRUE even when the privilege is missing —
+/// `GetLastError() == ERROR_NOT_ALL_ASSIGNED` is the authoritative signal.
+unsafe fn try_enable_shutdown_privilege() -> bool {
+    let mut token: ffi::HANDLE = std::ptr::null_mut();
+    if unsafe {
+        ffi::OpenProcessToken(
+            ffi::GetCurrentProcessToken(),
+            ffi::TOKEN_ADJUST_PRIVILEGES | ffi::TOKEN_QUERY,
+            &mut token,
+        )
+    } == 0
+    {
+        crate::logging::debug("privilege", "OpenProcessToken failed");
+        return false;
+    }
+
+    let name: Vec<u16> = ffi::SE_SHUTDOWN_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut luid = ffi::LUID {
+        LowPart: 0,
+        HighPart: 0,
+    };
+    if unsafe { ffi::LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) } == 0 {
+        crate::logging::debug(
+            "privilege",
+            "LookupPrivilegeValueW(SeShutdownPrivilege) failed",
+        );
+        unsafe { ffi::CloseHandle(token) };
+        return false;
+    }
+
+    let state = ffi::TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [ffi::LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: ffi::SE_PRIVILEGE_ENABLED,
+        }],
+    };
+    let called = unsafe {
+        ffi::AdjustTokenPrivileges(
+            token,
+            0,
+            &state,
+            0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    let err = unsafe { ffi::GetLastError() };
+    unsafe { ffi::CloseHandle(token) };
+
+    called != 0 && err == 0
+}
 
 const CLASS_NAME: &str = "HagibisHubMapper\0";
 
@@ -87,59 +239,65 @@ fn hid_kbd_usage_to_vk(usage: u8) -> Option<u16> {
         // Numbers 1–9: HID 0x1E–0x26 ⇒ VK_1–VK_9 (0x31–0x39)
         0x1E..=0x26 => Some((usage as u16) + 0x13),
         // Number 0
-        0x27 => Some(0x30),                        // VK_0
+        0x27 => Some(0x30), // VK_0
         // Enter, Escape, Backspace, Tab, Spacebar
-        0x28 => Some(0x0D),                        // VK_RETURN
-        0x29 => Some(0x1B),                        // VK_ESCAPE
-        0x2A => Some(0x08),                        // VK_BACK
-        0x2B => Some(0x09),                        // VK_TAB
-        0x2C => Some(0x20),                        // VK_SPACE
+        0x28 => Some(0x0D), // VK_RETURN
+        0x29 => Some(0x1B), // VK_ESCAPE
+        0x2A => Some(0x08), // VK_BACK
+        0x2B => Some(0x09), // VK_TAB
+        0x2C => Some(0x20), // VK_SPACE
         // Hyphen / Equals
-        0x2D => Some(0xBD),                        // VK_OEM_MINUS
-        0x2E => Some(0xBB),                        // VK_OEM_PLUS
+        0x2D => Some(0xBD), // VK_OEM_MINUS
+        0x2E => Some(0xBB), // VK_OEM_PLUS
         // Left / Right bracket, Backslash
-        0x2F => Some(0xDB),                        // VK_OEM_4  ( [ )
-        0x30 => Some(0xDD),                        // VK_OEM_6  ( ] )
-        0x31 => Some(0xDC),                        // VK_OEM_5  ( \ )
+        0x2F => Some(0xDB), // VK_OEM_4  ( [ )
+        0x30 => Some(0xDD), // VK_OEM_6  ( ] )
+        0x31 => Some(0xDC), // VK_OEM_5  ( \ )
         // Semicolon, Apostrophe, Grave
-        0x33 => Some(0xBA),                        // VK_OEM_1  ( ; )
-        0x34 => Some(0xDE),                        // VK_OEM_7  ( ' )
-        0x35 => Some(0xC0),                        // VK_OEM_3  ( ` )
+        0x33 => Some(0xBA), // VK_OEM_1  ( ; )
+        0x34 => Some(0xDE), // VK_OEM_7  ( ' )
+        0x35 => Some(0xC0), // VK_OEM_3  ( ` )
         // Comma, Period, Slash
-        0x36 => Some(0xBC),                        // VK_OEM_COMMA
-        0x37 => Some(0xBE),                        // VK_OEM_PERIOD
-        0x38 => Some(0xBF),                        // VK_OEM_2  ( / )
+        0x36 => Some(0xBC), // VK_OEM_COMMA
+        0x37 => Some(0xBE), // VK_OEM_PERIOD
+        0x38 => Some(0xBF), // VK_OEM_2  ( / )
         // Caps Lock
-        0x39 => Some(0x14),                        // VK_CAPITAL
+        0x39 => Some(0x14), // VK_CAPITAL
         // Function keys F1–F24
-        0x3A => Some(0x70), 0x3B => Some(0x71),    // VK_F1 – VK_F2
-        0x3C => Some(0x72), 0x3D => Some(0x73),    // VK_F3 – VK_F4
-        0x3E => Some(0x74), 0x3F => Some(0x75),    // VK_F5 – VK_F6
-        0x40 => Some(0x76), 0x41 => Some(0x77),    // VK_F7 – VK_F8
-        0x42 => Some(0x78), 0x43 => Some(0x79),    // VK_F9 – VK_F10
-        0x44 => Some(0x7A), 0x45 => Some(0x7B),    // VK_F11 – VK_F12
+        0x3A => Some(0x70),
+        0x3B => Some(0x71), // VK_F1 – VK_F2
+        0x3C => Some(0x72),
+        0x3D => Some(0x73), // VK_F3 – VK_F4
+        0x3E => Some(0x74),
+        0x3F => Some(0x75), // VK_F5 – VK_F6
+        0x40 => Some(0x76),
+        0x41 => Some(0x77), // VK_F7 – VK_F8
+        0x42 => Some(0x78),
+        0x43 => Some(0x79), // VK_F9 – VK_F10
+        0x44 => Some(0x7A),
+        0x45 => Some(0x7B), // VK_F11 – VK_F12
         // Print Screen, Scroll Lock, Pause
-        0x46 => Some(0x2C),                        // VK_SNAPSHOT
-        0x47 => Some(0x91),                        // VK_SCROLL
-        0x48 => Some(0x13),                        // VK_PAUSE
+        0x46 => Some(0x2C), // VK_SNAPSHOT
+        0x47 => Some(0x91), // VK_SCROLL
+        0x48 => Some(0x13), // VK_PAUSE
         // Insert, Home, PageUp
-        0x49 => Some(0x2D),                        // VK_INSERT
-        0x4A => Some(0x24),                        // VK_HOME
-        0x4B => Some(0x21),                        // VK_PRIOR
+        0x49 => Some(0x2D), // VK_INSERT
+        0x4A => Some(0x24), // VK_HOME
+        0x4B => Some(0x21), // VK_PRIOR
         // Delete, End, PageDown
-        0x4C => Some(0x2E),                        // VK_DELETE
-        0x4D => Some(0x23),                        // VK_END
-        0x4E => Some(0x22),                        // VK_NEXT
+        0x4C => Some(0x2E), // VK_DELETE
+        0x4D => Some(0x23), // VK_END
+        0x4E => Some(0x22), // VK_NEXT
         // Arrow keys
-        0x4F => Some(0x27),                        // VK_RIGHT
-        0x50 => Some(0x25),                        // VK_LEFT
-        0x51 => Some(0x28),                        // VK_DOWN
-        0x52 => Some(0x26),                        // VK_UP
+        0x4F => Some(0x27), // VK_RIGHT
+        0x50 => Some(0x25), // VK_LEFT
+        0x51 => Some(0x28), // VK_DOWN
+        0x52 => Some(0x26), // VK_UP
         // Keypad Number Lock and basic navigation
-        0x53 => Some(0x62),                        // VK_NUMPAD2 (down)
-        0x54 => Some(0x64),                        // VK_NUMPAD4 (left)
-        0x55 => Some(0x66),                        // VK_NUMPAD6 (right)
-        0x56 => Some(0x68),                        // VK_NUMPAD8 (up)
+        0x53 => Some(0x62), // VK_NUMPAD2 (down)
+        0x54 => Some(0x64), // VK_NUMPAD4 (left)
+        0x55 => Some(0x66), // VK_NUMPAD6 (right)
+        0x56 => Some(0x68), // VK_NUMPAD8 (up)
         _ => None,
     }
 }
@@ -152,8 +310,13 @@ unsafe extern "system" fn low_level_keyboard_hook(
     w_param: usize,
     l_param: isize,
 ) -> isize {
-    if code == ffi::HC_ACTION {
-        let info = &*(l_param as *const ffi::KBDLLHOOKSTRUCT);
+    if code == ffi::HC_ACTION
+        && G_SUPPRESSION_IDENTITY
+            .lock()
+            .ok()
+            .is_some_and(|identity| identity.is_some())
+    {
+        let info = unsafe { &*(l_param as *const ffi::KBDLLHOOKSTRUCT) };
 
         // Events injected by SendInput (our own synthetic keys) must pass
         // through — we only want to suppress genuine hardware events that
@@ -161,7 +324,7 @@ unsafe extern "system" fn low_level_keyboard_hook(
         if (info.flags & ffi::LLKHF_INJECTED) != 0
             || (info.flags & ffi::LLKHF_LOWER_IL_INJECTED) != 0
         {
-            return ffi::CallNextHookEx(0, code, w_param, l_param);
+            return unsafe { ffi::CallNextHookEx(0, code, w_param, l_param) };
         }
 
         // If the hub recently emitted this VK code, suppress the event
@@ -181,7 +344,7 @@ unsafe extern "system" fn low_level_keyboard_hook(
         }
     }
 
-    ffi::CallNextHookEx(0, code, w_param, l_param)
+    unsafe { ffi::CallNextHookEx(0, code, w_param, l_param) }
 }
 
 unsafe extern "system" fn wndproc(
@@ -200,15 +363,23 @@ unsafe extern "system" fn wndproc(
             let mut matched = false;
             if lparam != 0 {
                 let hdr = unsafe { &*(lparam as *const ffi::DEV_BROADCAST_HDR) };
+                if (hdr.dbcc_size as usize) < std::mem::size_of::<ffi::DEV_BROADCAST_HDR>() {
+                    return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
+                }
                 if hdr.dbcc_devicetype == ffi::DBT_DEVTYP_DEVICEINTERFACE {
-                    let di = unsafe {
-                        &*(lparam as *const ffi::DEV_BROADCAST_DEVICEINTERFACE_W)
+                    const NAME_OFFSET: usize =
+                        core::mem::offset_of!(ffi::DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name);
+                    const MAX_DEVICE_NAME_BYTES: usize = 512;
+                    let Some(name_bytes) = (hdr.dbcc_size as usize).checked_sub(NAME_OFFSET) else {
+                        return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
                     };
+                    if name_bytes < 2 || name_bytes > MAX_DEVICE_NAME_BYTES || name_bytes % 2 != 0 {
+                        return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
+                    }
+                    let di = unsafe { &*(lparam as *const ffi::DEV_BROADCAST_DEVICEINTERFACE_W) };
                     // Read the null-terminated wide device name up to dbcc_size.
                     let name_ptr = &di.dbcc_name as *const u16;
-                    let max_chars =
-                        (di.dbcc_size as usize - core::mem::offset_of!(ffi::DEV_BROADCAST_DEVICEINTERFACE_W, dbcc_name))
-                            / 2;
+                    let max_chars = (di.dbcc_size as usize - NAME_OFFSET) / 2;
                     let mut name_utf16: Vec<u16> = Vec::new();
                     for i in 0..max_chars.min(256) {
                         let c = unsafe { *name_ptr.add(i) };
@@ -225,6 +396,12 @@ unsafe extern "system" fn wndproc(
                 }
             }
             if wparam_u32 == ffi::DBT_DEVICEREMOVECOMPLETE && matched {
+                if let Ok(mut guard) = G_HUB_VKCODES.lock() {
+                    guard.clear();
+                }
+                *G_SUPPRESSION_IDENTITY
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = None;
                 if let Ok(guard) = G_DEVICE_PRESENT.lock() {
                     if let Some(ref dp) = *guard {
                         dp.store(false, Ordering::Relaxed);
@@ -238,15 +415,15 @@ unsafe extern "system" fn wndproc(
                 }
             }
         }
-        return ffi::DefWindowProcW(hwnd, msg, wparam, lparam);
+        return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
     if msg != ffi::WM_INPUT {
         if msg == ffi::WM_DESTROY {
-            ffi::PostQuitMessage(0);
+            unsafe { ffi::PostQuitMessage(0) };
             return 0;
         }
-        return ffi::DefWindowProcW(hwnd, msg, wparam, lparam);
+        return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
     }
 
     // Get the size of the raw input data
@@ -260,7 +437,8 @@ unsafe extern "system" fn wndproc(
             std::mem::size_of::<ffi::RAWINPUTHEADER>() as u32,
         );
     }
-    if size == 0 {
+    let header_size = std::mem::size_of::<ffi::RAWINPUTHEADER>();
+    if size == 0 || (size as usize) < header_size || (size as usize) > MAX_RAW_INPUT_BYTES {
         return 0;
     }
 
@@ -274,7 +452,18 @@ unsafe extern "system" fn wndproc(
             std::mem::size_of::<ffi::RAWINPUTHEADER>() as u32,
         )
     };
-    if copied == u32::MAX || copied == 0 {
+    if copied == u32::MAX
+        || copied == 0
+        || (copied as usize) < header_size
+        || (copied as usize) > buf.len()
+        || (size as usize) != copied as usize
+    {
+        return 0;
+    }
+
+    // Validate the header's declared packet length before casting it.
+    let declared_size = u32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+    if declared_size != buf.len() {
         return 0;
     }
 
@@ -284,17 +473,18 @@ unsafe extern "system" fn wndproc(
         return 0;
     }
 
-    // Filter: only process reports from our hub devices.
-    // RawInput registers by usage, so we get messages from ALL keyboards
-    // and consumer controls.  Query the device info to check VID/PID.
+    // Filter: only process reports from an explicitly pinned interface.
     {
         let mut info = ffi::RID_DEVICE_INFO {
             cbSize: std::mem::size_of::<ffi::RID_DEVICE_INFO>() as u32,
             dwType: 0,
             u: ffi::RID_DEVICE_INFO_UNION {
                 hid: ffi::RID_DEVICE_INFO_HID {
-                    dwVendorId: 0, dwProductId: 0, dwVersionNumber: 0,
-                    usUsagePage: 0, usUsage: 0,
+                    dwVendorId: 0,
+                    dwProductId: 0,
+                    dwVersionNumber: 0,
+                    usUsagePage: 0,
+                    usUsage: 0,
                 },
             },
         };
@@ -307,39 +497,75 @@ unsafe extern "system" fn wndproc(
                 &mut info_size,
             )
         };
-        if ret == u32::MAX || ret == 0 {
+        if ret == u32::MAX
+            || ret == 0
+            || info_size == 0
+            || info_size as usize > std::mem::size_of::<ffi::RID_DEVICE_INFO>()
+        {
             return 0;
         }
-        let is_hub = unsafe {
-            info.u.hid.dwVendorId == 0x05AC && info.u.hid.dwProductId == 0x029C
-                || info.u.hid.dwVendorId == 0x0C76 && info.u.hid.dwProductId == 0x1710
+        let Some(pinned) = G_SUPPRESSION_IDENTITY.lock().ok().and_then(|g| g.clone()) else {
+            return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
         };
-        if !is_hub {
-            // Not our hub — let the system handle this message normally
-            return ffi::DefWindowProcW(hwnd, msg, wparam, lparam);
+        let observed = identity::ObservedIdentity {
+            vid: info.u.hid.dwVendorId as u16,
+            pid: info.u.hid.dwProductId as u16,
+            usage_page: info.u.hid.usUsagePage,
+            usage: info.u.hid.usUsage,
+            container_id: None,
+            interface_id: None,
+        };
+        // Raw Input exposes the interface path. The container is obtained
+        // authoritatively from SetupAPI during pinned startup.
+        let path = raw_input_device_name(header.hDevice);
+        let observed = identity::ObservedIdentity {
+            container_id: G_CONTAINER_ID.lock().ok().and_then(|g| g.clone()),
+            interface_id: path,
+            ..observed
+        };
+        if !identity::pinned_matches(&pinned, &observed) {
+            return unsafe { ffi::DefWindowProcW(hwnd, msg, wparam, lparam) };
         }
     }
 
     // HID data follows the header
     let hid_offset = std::mem::size_of::<ffi::RAWINPUTHEADER>();
-    if hid_offset + 8 > buf.len() {
-        return 0;
-    }
+    let hid_header_end = match hid_offset.checked_add(8) {
+        Some(end) if end <= buf.len() => end,
+        _ => return 0,
+    };
     // RAWHID: dwSizeHid (u32) + dwCount (u32) + bRawData[]
-    let dw_size_hid = u32::from_ne_bytes([buf[hid_offset], buf[hid_offset + 1], buf[hid_offset + 2], buf[hid_offset + 3]]);
-    let dw_count = u32::from_ne_bytes([buf[hid_offset + 4], buf[hid_offset + 5], buf[hid_offset + 6], buf[hid_offset + 7]]);
+    let dw_size_hid = u32::from_ne_bytes([
+        buf[hid_offset],
+        buf[hid_offset + 1],
+        buf[hid_offset + 2],
+        buf[hid_offset + 3],
+    ]);
+    let dw_count = u32::from_ne_bytes([
+        buf[hid_offset + 4],
+        buf[hid_offset + 5],
+        buf[hid_offset + 6],
+        buf[hid_offset + 7],
+    ]);
 
     if dw_size_hid == 0 || dw_count == 0 {
         return 0;
     }
 
-    let data_begin = hid_offset + 8;
-    let data_len = (dw_size_hid as usize) * (dw_count as usize);
-    if data_begin + data_len > buf.len() {
+    let data_begin = hid_header_end;
+    let data_len = match hid_payload_len(dw_size_hid, dw_count, buf.len() - data_begin) {
+        Some(len) => len,
+        None => return 0,
+    };
+    let data_end = match data_begin.checked_add(data_len) {
+        Some(end) if end <= buf.len() => end,
+        _ => return 0,
+    };
+    if data_end != buf.len() {
         return 0;
     }
 
-    let hid_data = &buf[data_begin..data_begin + data_len];
+    let hid_data = &buf[data_begin..data_end];
 
     // ── Report ID heuristic ─────────────────────────────────────────────
     // The hub's HID interfaces do NOT emit a report ID byte: the raw data
@@ -376,14 +602,30 @@ unsafe extern "system" fn wndproc(
             }
             // Modifier bits (both left and right variants mapped to
             // the same VK because WH_KEYBOARD_LL reports them identically).
-            if kb.modifier & 0x01 != 0 { guard.insert(ffi::VK_CONTROL, now); }
-            if kb.modifier & 0x10 != 0 { guard.insert(ffi::VK_CONTROL, now); }
-            if kb.modifier & 0x02 != 0 { guard.insert(ffi::VK_SHIFT, now); }
-            if kb.modifier & 0x20 != 0 { guard.insert(ffi::VK_SHIFT, now); }
-            if kb.modifier & 0x04 != 0 { guard.insert(ffi::VK_MENU, now); }
-            if kb.modifier & 0x40 != 0 { guard.insert(ffi::VK_MENU, now); }
-            if kb.modifier & 0x08 != 0 { guard.insert(ffi::VK_LWIN, now); }
-            if kb.modifier & 0x80 != 0 { guard.insert(ffi::VK_RWIN, now); }
+            if kb.modifier & 0x01 != 0 {
+                guard.insert(ffi::VK_CONTROL, now);
+            }
+            if kb.modifier & 0x10 != 0 {
+                guard.insert(ffi::VK_CONTROL, now);
+            }
+            if kb.modifier & 0x02 != 0 {
+                guard.insert(ffi::VK_SHIFT, now);
+            }
+            if kb.modifier & 0x20 != 0 {
+                guard.insert(ffi::VK_SHIFT, now);
+            }
+            if kb.modifier & 0x04 != 0 {
+                guard.insert(ffi::VK_MENU, now);
+            }
+            if kb.modifier & 0x40 != 0 {
+                guard.insert(ffi::VK_MENU, now);
+            }
+            if kb.modifier & 0x08 != 0 {
+                guard.insert(ffi::VK_LWIN, now);
+            }
+            if kb.modifier & 0x80 != 0 {
+                guard.insert(ffi::VK_RWIN, now);
+            }
         }
     }
 
@@ -396,14 +638,58 @@ unsafe extern "system" fn wndproc(
         }
     }
 
-    // Return 0 — prevents DefWindowProc from generating legacy WM_KEYDOWN.
-    // Together with RIDEV_EXCLUDE, this blocks the original events from the
-    // foreground application.
     0
 }
 
-impl HIDBackend for WinHIDManager {
-    fn seize(&mut self) -> Result<(), Error> {
+fn raw_input_device_name(device: ffi::HANDLE) -> Option<String> {
+    unsafe {
+        let mut chars = 0u32;
+        if ffi::GetRawInputDeviceInfoW(
+            device,
+            ffi::RIDI_DEVICENAME,
+            std::ptr::null_mut(),
+            &mut chars,
+        ) == u32::MAX
+            || chars == 0
+            || chars > 4096
+        {
+            return None;
+        }
+        let mut buf = vec![0u16; chars as usize + 1];
+        let got = ffi::GetRawInputDeviceInfoW(
+            device,
+            ffi::RIDI_DEVICENAME,
+            buf.as_mut_ptr() as *mut std::ffi::c_void,
+            &mut chars,
+        );
+        (got != u32::MAX && got > 0).then(|| String::from_utf16_lossy(&buf[..got as usize]))
+    }
+}
+
+impl WinHIDManager {
+    /// Start Windows capture only for a complete, trusted physical identity.
+    pub(crate) fn seize_pinned(&mut self, pinned: identity::PinnedIdentity) -> Result<(), Error> {
+        if !pinned.validate() {
+            self.release();
+            return Err(Error::Seize("incomplete pinned Windows identity".into()));
+        }
+        // Resolve the authoritative physical identity before registering any
+        // exclusion or installing the global hook.
+        self.hub_identity = identity::query_hub_identity();
+        if self.hub_identity.container_id.as_deref() != Some(pinned.container_id.as_str()) {
+            self.release();
+            return Err(Error::Seize(
+                "pinned Windows container identity not present".into(),
+            ));
+        }
+        self.suppression_identity = Some(pinned.clone());
+        *G_CONTAINER_ID.lock().unwrap_or_else(|e| e.into_inner()) =
+            self.hub_identity.container_id.clone();
+
+        // Bootstrap the destructive-binding privilege once per process (the
+        // injector lazily retries if seize never ran).
+        ensure_shutdown_privilege();
+
         *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.reports.clone());
 
         let class_name: Vec<u16> = CLASS_NAME.encode_utf16().collect();
@@ -424,6 +710,7 @@ impl HIDBackend for WinHIDManager {
 
         let atom = unsafe { ffi::RegisterClassExW(&wc) };
         if atom == 0 {
+            *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(Error::Seize("RegisterClassExW failed".into()));
         }
 
@@ -433,7 +720,10 @@ impl HIDBackend for WinHIDManager {
                 class_name.as_ptr(),
                 class_name.as_ptr(),
                 0,
-                0, 0, 0, 0,
+                0,
+                0,
+                0,
+                0,
                 ffi::HWND_MESSAGE as ffi::HWND,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
@@ -444,6 +734,7 @@ impl HIDBackend for WinHIDManager {
             // Unregister the class we just registered, else a later seize()
             // fails with ERROR_CLASS_ALREADY_EXISTS and never restarts.
             unsafe { ffi::UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut()) };
+            *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(Error::Seize("CreateWindowExW failed".into()));
         }
         self.window = hwnd;
@@ -451,8 +742,8 @@ impl HIDBackend for WinHIDManager {
         // Register for raw input from keyboard + consumer interfaces
         let devices = [
             ffi::RAWINPUTDEVICE {
-                usUsagePage: 1,  // Generic Desktop
-                usUsage: 6,      // Keyboard
+                usUsagePage: 1, // Generic Desktop
+                usUsage: 6,     // Keyboard
                 dwFlags: ffi::RIDEV_INPUTSINK | ffi::RIDEV_EXCLUDE,
                 hwndTarget: hwnd,
             },
@@ -478,6 +769,7 @@ impl HIDBackend for WinHIDManager {
                 ffi::UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut());
             }
             self.window = std::ptr::null_mut();
+            *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
             return Err(Error::Seize("RegisterRawInputDevices failed".into()));
         }
 
@@ -500,7 +792,10 @@ impl HIDBackend for WinHIDManager {
             unsafe { ffi::DestroyWindow(hwnd) };
             unsafe { ffi::UnregisterClassW(class_name.as_ptr(), std::ptr::null_mut()) };
             self.window = std::ptr::null_mut();
-            return Err(Error::Seize("SetWindowsHookExW(WH_KEYBOARD_LL) failed".into()));
+            *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            return Err(Error::Seize(
+                "SetWindowsHookExW(WH_KEYBOARD_LL) failed".into(),
+            ));
         }
 
         // Register for device-interface change notifications so the wndproc
@@ -533,8 +828,17 @@ impl HIDBackend for WinHIDManager {
         // Share the device_present flag with the wndproc so WM_DEVICECHANGE
         // messages can update it, then mark the device as present — seize
         // succeeded so the hub is connected right now.
-        *G_DEVICE_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(self.device_present.clone());
+        *G_DEVICE_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some(self.device_present.clone());
         self.device_present.store(true, Ordering::Relaxed);
+
+        // Publish the validated pin only after all startup steps succeeded.
+        *G_SUPPRESSION_IDENTITY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(pinned);
+        if let Some(cid) = self.hub_identity.container_id.as_deref() {
+            crate::logging::debug("seize", &format!("hub container id: {cid}"));
+        }
         Ok(())
     }
 
@@ -588,8 +892,9 @@ impl HIDBackend for WinHIDManager {
             pt_y: 0,
         };
 
-        let has_msg =
-            unsafe { ffi::PeekMessageW(&mut msg, self.window, 0, 0, 1 /* PM_REMOVE */) };
+        let has_msg = unsafe {
+            ffi::PeekMessageW(&mut msg, self.window, 0, 0, 1 /* PM_REMOVE */)
+        };
         if has_msg != 0 {
             if msg.message == ffi::WM_QUIT {
                 *self.running.lock().unwrap_or_else(|e| e.into_inner()) = false;
@@ -645,5 +950,58 @@ impl HIDBackend for WinHIDManager {
         *G_REPORTS.lock().unwrap_or_else(|e| e.into_inner()) = None;
         // Clear the device present flag so the wndproc doesn't hold a stale Arc.
         *G_DEVICE_PRESENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *G_SUPPRESSION_IDENTITY
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *G_CONTAINER_ID.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        self.suppression_identity = None;
+        self.hub_identity = identity::DeviceIdentity::default();
+    }
+}
+
+impl HIDBackend for WinHIDManager {
+    fn seize(&mut self) -> Result<(), Error> {
+        // The shipped runtime has no Windows owner/configuration path yet.
+        // Never turn an untrusted generic HID request into suppression.
+        self.release();
+        Err(Error::Seize(
+            "Windows runtime is disabled: suppression requires an internal, explicitly validated pinned identity".into(),
+        ))
+    }
+
+    fn run_once(&mut self, timeout_ms: u32) -> Result<Option<Report>, Error> {
+        WinHIDManager::run_once(self, timeout_ms)
+    }
+
+    fn is_device_present(&self) -> bool {
+        self.device_present.load(Ordering::Relaxed)
+    }
+
+    fn release(&mut self) {
+        WinHIDManager::release(self)
+    }
+}
+
+#[cfg(test)]
+mod backend_tests {
+    use super::*;
+
+    #[test]
+    fn generic_seize_fails_closed_and_clears_suppression() {
+        let mut manager = WinHIDManager::new();
+        *G_SUPPRESSION_IDENTITY.lock().unwrap() = Some(identity::PinnedIdentity {
+            vid: 1,
+            pid: 1,
+            usage_page: 1,
+            usage: 1,
+            container_id: "test-container".into(),
+            interface_id: "test-interface".into(),
+        });
+
+        let error = HIDBackend::seize(&mut manager).unwrap_err();
+
+        assert!(error.to_string().contains("Windows runtime is disabled"));
+        assert!(G_SUPPRESSION_IDENTITY.lock().unwrap().is_none());
+        assert!(G_REPORTS.lock().unwrap().is_none());
     }
 }

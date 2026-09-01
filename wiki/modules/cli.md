@@ -1,18 +1,21 @@
 ---
 title: "CLI Entry Point"
-description: "Main terminal application entry point — orchestration of config loading, backend initialization, event loop, and graceful shutdown"
+description: "Supported terminal client for agent status, explicit non-seizing discovery, and session-bound trust decisions"
 category: "modules"
 source_files:
   - "src/cli.rs"
 created: "2026-06-25"
-last_updated: "2026-06-30"
+last_updated: "2026-09-02"
 ---
 
 # CLI Entry Point
 
 ## Purpose
 
-The CLI module is the main entry point for the override-hub terminal application. It orchestrates the full application lifecycle: loading [configuration](../modules/config.md), initialising platform-specific [backends](../modules/backend.md) (device capture, input injection, and focus tracking), entering the [engine](../modules/engine.md)'s main event loop that polls for hardware reports and dispatches mapped actions, and performing a clean shutdown on termination. It is the glue layer that ties together all other subsystems — see [architecture](../architecture.md) for the high-level system design.
+The CLI is a thin NDJSON 1.0 client of the per-user agent. The agent owns
+configuration, the engine, the macOS daemon connection, and injection; the CLI
+does not instantiate a backend or seize devices. It is the supported workflow
+for explicit, non-seizing discovery and trust decisions.
 
 ## Key Files
 
@@ -34,17 +37,39 @@ The sole public entry point. Called from the library root (`lib::run()`). It doe
 | `log_dir() -> PathBuf` | Resolves the log directory. On macOS uses [`crate::ffi::real_home()`](../modules/ffi.md) to build `~/Library/Logs/override-hub`. On Windows uses `%LOCALAPPDATA%/override-hub/logs`. Other platforms return the current directory. |
 | `running() -> bool` | Atomic flag guarded by a `Once`-installed Ctrl+C handler; returns `true` until SIGINT is received |
 
-## Lifecycle
+## Interactive lifecycle
 
 The `run()` function follows a strict sequence of phases:
 
-1. **Config resolution** — determine `config_dir()` from platform conventions. On unix, set `umask(0o077)` before calling `create_dir_all` (ensures the config directory is created with mode `0o700`), then restore the old umask. On non-unix, create the directory directly. Load or create the default `config.toml`.
-2. **[Logging](../modules/logging.md) initialisation** — read the configured log level from config, initialise the logging subsystem with `log_dir()`.
-3. **Backend instantiation** — create platform-specific HID backend, event injector, and focus-query objects via conditional compilation.
-4. **Device seize** — call `seize_backend.seize()` to capture the HID device.
-5. **[TUI](../modules/tui.md) setup** — create a `TuiState`, set initial `seized = true`, hide the terminal cursor.
-6. **Main loop** — poll for hardware reports at ~20 Hz (50 ms interval), resolve the focused application, map reports through the config, dispatch actions, render TUI.
-7. **Shutdown** — restore the terminal cursor, release the HID device via `seize_backend.release()`.
+1. Connect to the agent socket and send `Hello` (NDJSON 1.0).
+2. Request logs, status, and config snapshots for the TUI.
+3. Reconnect with backoff and repeat the handshake after EOF.
+4. Send `EngineStart`/`EngineStop` only as agent commands; the CLI never owns
+   the seize lifecycle directly.
+
+## Explicit discovery workflow
+
+Discovery requires the engine to be stopped and an exact pending config entry.
+It observes matching interfaces without seizing them:
+
+```bash
+./target/debug/hagibis_hub_mapper discover --config-index N
+```
+
+The complete result includes `status`, `discovery_id`, `lease_token`,
+`expires_in_ms`, and nonempty identities. On the same socket session, choose
+one identity and commit the decision in one command:
+
+```bash
+./target/debug/hagibis_hub_mapper discover --config-index N --pin --identity-index M
+./target/debug/hagibis_hub_mapper discover --config-index N --block --identity-index M
+```
+
+The lease token is single-use, session-bound, daemon-generation-bound, and
+TTL-bound. Reconnect, rediscovery, or expiry requires a new token. Trust
+success returns `committed: true`; `apply_pending: true` means the durable
+config commit succeeded but runtime reconciliation is pending. Only complete
+Pinned entries are eligible for runtime seize.
 
 ## Main Loop
 
@@ -106,7 +131,8 @@ let (mut seize_backend, injector, focus_query) = {
 };
 ```
 
-- `IOKitManager` — seizes the HID device via IOKit.
+- `IOKitManager` is not instantiated by this client; the root daemon seizes
+  only complete Pinned entries after the agent sends `seize_set`.
 - `CGEventInjector` — injects input events via Core Graphics.
 - `NSWorkspaceFocus` — queries the currently focused application via NSWorkspace.
 
@@ -120,7 +146,9 @@ let (mut seize_backend, injector, focus_query) = {
 };
 ```
 
-- `WinHIDManager` — seizes the HID device via Windows HID APIs.
+- Windows runtime is disabled/experimental; the shipped agent/daemon stubs do
+  not provide mapping. A future pinned container/interface integration and
+  runtime owner are required before enabling it.
 - `SendInputInjector` — injects input events via `SendInput`.
 - `Win32Focus` — queries the focused window via the Win32 API.
 
@@ -153,4 +181,5 @@ pub fn run() -> Result<(), crate::error::Error> {
 }
 ```
 
-The function is the single entry path for the `override-hub` binary; there is no alternative mode of operation.
+With no arguments the binary runs the interactive client. The `discover`
+subcommand is the explicit one-shot trust workflow.

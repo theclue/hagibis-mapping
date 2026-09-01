@@ -21,10 +21,18 @@ impl KeyCode {
 pub struct ConsumerBits(pub u8);
 
 impl ConsumerBits {
-    pub fn has_vol_up(&self) -> bool   { self.0 & 0x01 != 0 }
-    pub fn has_vol_down(&self) -> bool { self.0 & 0x02 != 0 }
-    pub fn has_mute(&self) -> bool     { self.0 & 0x04 != 0 }
-    pub fn has_play_pause(&self) -> bool { self.0 & 0x40 != 0 }
+    pub fn has_vol_up(&self) -> bool {
+        self.0 & 0x01 != 0
+    }
+    pub fn has_vol_down(&self) -> bool {
+        self.0 & 0x02 != 0
+    }
+    pub fn has_mute(&self) -> bool {
+        self.0 & 0x04 != 0
+    }
+    pub fn has_play_pause(&self) -> bool {
+        self.0 & 0x40 != 0
+    }
 }
 
 #[cfg(test)]

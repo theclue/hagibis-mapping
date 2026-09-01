@@ -66,6 +66,26 @@
       },
       "options": { "cwd": "${workspaceFolder}" },
       "problemMatcher": []
+    },
+    {
+      "label": "🎛️ Agent (dev)",
+      "type": "shell",
+      "command": "cargo run --bin hagibis-agent",
+      "windows": {
+        "command": "echo 'su Windows hagibis-agent è uno stub — GUI nativa e named-pipe: prossima sessione (vedi README)'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🛡️ Daemon (dev)",
+      "type": "shell",
+      "command": "echo 'Il daemon è root e non si avvia da VS Code. Ricetta (README — Developer fallback): cargo build --bin hagibis-daemon; sudo cp target/debug/hagibis-daemon /usr/local/libexec/; sudo mkdir -p /var/log/override-hub; sudo launchctl bootstrap system build/launchd/com.gabrielebaldassarre.override-hub.daemon.plist. Rimuovere: sudo launchctl bootout system/com.gabrielebaldassarre.override-hub.daemon'",
+      "windows": {
+        "command": "echo 'hagibis-daemon è solo macOS (LaunchDaemon di sistema)'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
     }
   ],
   "inputs": [

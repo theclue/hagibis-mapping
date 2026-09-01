@@ -29,8 +29,8 @@ const MAX_LOG_BYTES: u64 = 10 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum LogLevel {
     Error = 0,
-    Warn  = 1,
-    Info  = 2,
+    Warn = 1,
+    Info = 2,
     Debug = 3,
 }
 
@@ -44,12 +44,14 @@ struct LogState {
 
 pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
     #[cfg(unix)]
-    let old_umask = unsafe { umask(0o077) };
+    let old_umask = unsafe { libc::umask(0o077) };
     // The log directory is created under umask 0o077 → mode 0700, so only the
     // owning user can read the logs (they may contain keystroke/state info).
     std::fs::create_dir_all(&dir).map_err(Error::Io)?;
     #[cfg(unix)]
-    unsafe { umask(old_umask); }
+    unsafe {
+        libc::umask(old_umask);
+    }
 
     let log_path = dir.join("hagibis.log");
 
@@ -77,7 +79,7 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
             .open(&log_path)
             .map_err(Error::Io)?;
         let fd = f.as_raw_fd();
-        if unsafe { flock(fd, LOCK_EX | LOCK_NB) } == -1 {
+        if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == -1 {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
         f
@@ -100,8 +102,11 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
     #[cfg(unix)]
     {
         use std::os::fd::AsRawFd;
-        let fd = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner())
-            .as_ref().map(|s| s.file.as_raw_fd());
+        let fd = LOG_STATE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|s| s.file.as_raw_fd());
         if let Some(fd) = fd {
             // Log file mode 0600 — consistent with the config file. The log
             // may contain sensitive keystroke/state info, so it must not be
@@ -120,14 +125,7 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
 #[cfg(unix)]
 unsafe extern "C" {
     fn fchmod(fd: i32, mode: u16) -> i32;
-    fn flock(fd: i32, operation: i32) -> i32;
-    fn umask(mode: u16) -> u16;
 }
-
-#[cfg(unix)]
-const LOCK_EX: i32 = 0x02;
-#[cfg(unix)]
-const LOCK_NB: i32 = 0x04;
 
 pub fn debug(cat: &str, msg: &str) {
     write_log(LogLevel::Debug, cat, msg);
@@ -155,11 +153,18 @@ fn write_log(level: LogLevel, cat: &str, msg: &str) {
             let ms = elapsed.as_millis();
             let level_str = match level {
                 LogLevel::Error => "ERROR",
-                LogLevel::Warn  => "WARN ",
-                LogLevel::Info  => "INFO ",
+                LogLevel::Warn => "WARN ",
+                LogLevel::Info => "INFO ",
                 LogLevel::Debug => "DEBUG",
             };
-            let line = format!("{:>8}.{:03} [{}] {}: {}\n", ms / 1000, ms % 1000, level_str, sanitize(cat), sanitize(msg));
+            let line = format!(
+                "{:>8}.{:03} [{}] {}: {}\n",
+                ms / 1000,
+                ms % 1000,
+                level_str,
+                sanitize(cat),
+                sanitize(msg)
+            );
             let _ = state.file.write_all(line.as_bytes());
             let _ = state.file.flush();
         }
@@ -276,7 +281,7 @@ mod tests {
         let file = std::fs::File::open(&log_path).expect("log file should exist");
         let fd = file.as_raw_fd();
 
-        let rc = unsafe { flock(fd, LOCK_EX | LOCK_NB) };
+        let rc = unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) };
         assert_eq!(
             rc, -1,
             "flock should fail because log file is already exclusively locked"
@@ -304,7 +309,8 @@ mod tests {
         let meta = std::fs::metadata(&dir).expect("log dir should exist");
         let mode = meta.permissions().mode();
         assert_eq!(
-            mode & 0o777, 0o700,
+            mode & 0o777,
+            0o700,
             "log directory should be mode 0700 (umask 0077), got {:o}",
             mode & 0o777
         );
@@ -338,12 +344,16 @@ mod tests {
         );
         let old_meta = std::fs::metadata(dir.join("hagibis.log.old")).unwrap();
         assert_eq!(
-            old_meta.len(), 11 * 1024 * 1024,
+            old_meta.len(),
+            11 * 1024 * 1024,
             "old rotated log should still be 11 MB"
         );
 
         // A fresh hagibis.log should exist and be much smaller
-        assert!(dir.join("hagibis.log").exists(), "new log file should exist");
+        assert!(
+            dir.join("hagibis.log").exists(),
+            "new log file should exist"
+        );
         let new_meta = std::fs::metadata(&log_path).unwrap();
         assert!(
             new_meta.len() < 10 * 1024 * 1024,
@@ -385,7 +395,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
 
         init(LogLevel::Info, dir.clone()).expect("init should succeed");
-        assert!(dir.join("hagibis.log").exists(), "log file should exist after init");
+        assert!(
+            dir.join("hagibis.log").exists(),
+            "log file should exist after init"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

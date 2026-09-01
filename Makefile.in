@@ -16,6 +16,9 @@ APP_NAME    := HagibisMapping
 APP_DISPLAY := "Hagibis Mapping"
 APP_VERSION := @APP_VERSION@
 GUI_DIR     := $(PROJECT_ROOT)/gui
+LAUNCHD_DIR := $(PROJECT_ROOT)/build/launchd
+DAEMON_LABEL := com.gabrielebaldassarre.override-hub.daemon
+DAEMON_DEV_LABEL := com.gabrielebaldassarre.override-hub.daemon.dev
 
 # ── Default target ────────────────────────────────────────────────────────
 .PHONY: all
@@ -32,22 +35,29 @@ build:
 	$(CARGO) build $(CARGO_FLAGS)
 
 # ── macOS GUI ─────────────────────────────────────────────────────────────
+# The GUI is a pure socket client of hagibis-agent: plain Swift, no C shim
+# and no link against the Rust staticlib (all I/O goes over the Unix socket).
 .PHONY: gui
-gui: build
+gui:
 	@echo "Building GUI..."
-	HELPER_O=$$(ls $(TARGET_DIR)/build/hagibis_hub_mapper-*/out/*nsevent_helper*.o 2>/dev/null | head -1); \
-	$(CLANG) -c $(GUI_DIR)/elevate.c -o $(GUI_DIR)/elevate.o; \
 	$(SWIFTC) -o $(GUI_DIR)/$(APP_NAME) \
-	    $(GUI_DIR)/main.swift $(GUI_DIR)/elevate.o \
-	    $(TARGET_DIR)/libhagibis_hub_mapper.a $$HELPER_O \
-	    -framework IOKit -framework CoreGraphics \
-	    -framework Foundation -framework AppKit -framework Security; \
-	rm -f $(GUI_DIR)/elevate.o
+	    $(GUI_DIR)/main.swift $(GUI_DIR)/AgentClient.swift $(GUI_DIR)/Onboarding.swift \
+	    -framework Foundation -framework AppKit -framework ServiceManagement
 
 # ── macOS bundle + DMG ────────────────────────────────────────────────────
+# `dist` is intentionally deferred until release signing/notarization exists.
+# `dist-dev` is the explicit development-only bundle target and uses an
+# ad-hoc signature; it must not be used as a distributable release artifact.
 .PHONY: dist
-dist: gui
+dist:
+	@echo "Release packaging is deferred; use 'make dist-dev' for a local development bundle." >&2
+	@exit 1
+
+.PHONY: dist-dev
+dist-dev: gui
 ifeq ($(TARGET_OS),macos)
+	@echo "Building agent + daemon binaries (release)..."
+	$(CARGO) build --release --bins
 	@echo "Packaging .app bundle..."
 	ICONSET=$(GUI_DIR)/AppIcon.iconset; mkdir -p $$ICONSET; \
 	for sz in 16 32 64 128 256 512; do \
@@ -55,12 +65,32 @@ ifeq ($(TARGET_OS),macos)
 	done; \
 	iconutil -c icns $$ICONSET -o $(GUI_DIR)/AppIcon.icns 2>/dev/null; rm -rf $$ICONSET
 	APP_BUNDLE=$(GUI_DIR)/$(APP_NAME).app; \
-	rm -rf $$APP_BUNDLE; mkdir -p $$APP_BUNDLE/Contents/MacOS $$APP_BUNDLE/Contents/Resources; \
+	AGENT_BIN=$(PROJECT_ROOT)/target/release/hagibis-agent; \
+	DAEMON_BIN=$(PROJECT_ROOT)/target/release/hagibis-daemon; \
+	LAUNCHD_DIR=$(PROJECT_ROOT)/build/launchd; \
+	AGENT_PLIST=$$LAUNCHD_DIR/com.gabrielebaldassarre.override-hub.agent.plist; \
+	DAEMON_PLIST=$$LAUNCHD_DIR/com.gabrielebaldassarre.override-hub.daemon.plist; \
+	DAEMON_DEV_PLIST=$$LAUNCHD_DIR/com.gabrielebaldassarre.override-hub.daemon.dev.plist; \
+	for f in $$AGENT_BIN $$DAEMON_BIN $$AGENT_PLIST $$DAEMON_PLIST $$DAEMON_DEV_PLIST; do \
+	    test -f $$f || { echo "ERROR: missing $$f (run ./configure && cargo build --release --bins)" >&2; exit 1; }; \
+	done; \
+	rm -rf $$APP_BUNDLE; mkdir -p $$APP_BUNDLE/Contents/MacOS $$APP_BUNDLE/Contents/Resources \
+	    $$APP_BUNDLE/Contents/Helpers \
+	    $$APP_BUNDLE/Contents/Library/LaunchAgents $$APP_BUNDLE/Contents/Library/LaunchDaemons; \
 	cp $(GUI_DIR)/$(APP_NAME) $$APP_BUNDLE/Contents/MacOS/$(APP_NAME); \
 	cp $(GUI_DIR)/AppIcon.icns $$APP_BUNDLE/Contents/Resources/AppIcon.icns; \
 	cp $(GUI_DIR)/hub.png $$APP_BUNDLE/Contents/Resources/hub.png 2>/dev/null || true; \
 	cp $(GUI_DIR)/Info.plist $$APP_BUNDLE/Contents/Info.plist; \
+	cp $$AGENT_BIN $$APP_BUNDLE/Contents/Helpers/hagibis-agent; \
+	cp $$DAEMON_BIN $$APP_BUNDLE/Contents/Helpers/hagibis-daemon; \
+	cp $$AGENT_PLIST $$APP_BUNDLE/Contents/Library/LaunchAgents/com.gabrielebaldassarre.override-hub.agent.plist; \
+	cp $$DAEMON_PLIST $$APP_BUNDLE/Contents/Library/LaunchDaemons/com.gabrielebaldassarre.override-hub.daemon.plist; \
+	cp $$DAEMON_DEV_PLIST $$APP_BUNDLE/Contents/Library/LaunchDaemons/com.gabrielebaldassarre.override-hub.daemon.dev.plist; \
 	xattr -cr $$APP_BUNDLE 2>/dev/null || true; \
+	codesign --force --sign - --options runtime \
+	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE/Contents/Helpers/hagibis-agent; \
+	codesign --force --sign - --options runtime \
+	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE/Contents/Helpers/hagibis-daemon; \
 	codesign --force --deep --sign - --options runtime \
 	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE; \
 	if ! codesign --display --verbose=4 $$APP_BUNDLE 2>&1 | grep -q 'flags=.*runtime'; then \
@@ -68,11 +98,6 @@ ifeq ($(TARGET_OS),macos)
 	fi; \
 	APP_BUNDLE=$(GUI_DIR)/$(APP_NAME).app; \
 	echo "Bundle ready: $$APP_BUNDLE"; \
-	echo "Clearing quarantine + resetting TCC..."; \
-	xattr -dr com.apple.quarantine $$APP_BUNDLE 2>/dev/null || true; \
-	tccutil reset ListenEvent   com.gabrielebaldassarre.override-hub >/dev/null 2>&1 || true; \
-	tccutil reset Accessibility com.gabrielebaldassarre.override-hub >/dev/null 2>&1 || true; \
-	tccutil reset All           com.gabrielebaldassarre.override-hub >/dev/null 2>&1 || true; \
 	echo "Creating DMG..."; \
 	DMG_FILE=$(GUI_DIR)/$(APP_NAME)-$(APP_VERSION).dmg; \
 	STAGE=$(GUI_DIR)/dmg-staging; \
@@ -88,13 +113,50 @@ endif
 
 # ── Install / uninstall ───────────────────────────────────────────────────
 .PHONY: install
-install: all
 ifeq ($(TARGET_OS),macos)
+install: dist-dev
+	@echo "Stopping any development daemon before normal installation..."
+	@sudo launchctl bootout system/$(DAEMON_DEV_LABEL) 2>/dev/null || true
+	@if sudo launchctl print system/$(DAEMON_DEV_LABEL) >/dev/null 2>&1; then echo "ERROR: $(DAEMON_DEV_LABEL) is still loaded; refusing install." >&2; exit 1; fi
 	@echo "Installing $(APP_NAME).app to /Applications..."
 	cp -R $(GUI_DIR)/$(APP_NAME).app /Applications/
 else
+install: build
 	install -d $(DESTDIR)$(bindir)
 	install $(TARGET_DIR)/hagibis_hub_mapper $(DESTDIR)$(bindir)
+endif
+
+# ── Daemon lifecycle (the normal and development plists share one service) ─
+.PHONY: daemon-bootstrap daemon-bootstrap-dev daemon-bootout daemon-bootout-dev daemon-status daemon-status-dev
+ifeq ($(TARGET_OS),macos)
+daemon-bootstrap:
+	@sudo launchctl bootout system/$(DAEMON_DEV_LABEL) 2>/dev/null || true
+	@if sudo launchctl print system/$(DAEMON_DEV_LABEL) >/dev/null 2>&1; then echo "ERROR: development daemon remains loaded; refusing normal bootstrap." >&2; exit 1; fi
+	@sudo launchctl bootstrap system $(LAUNCHD_DIR)/$(DAEMON_LABEL).plist
+	@if sudo launchctl print system/$(DAEMON_DEV_LABEL) >/dev/null 2>&1; then echo "ERROR: development daemon loaded alongside normal daemon." >&2; exit 1; fi
+	@sudo launchctl print system/$(DAEMON_LABEL)
+
+daemon-bootstrap-dev:
+	@sudo launchctl bootout system/$(DAEMON_LABEL) 2>/dev/null || true
+	@if sudo launchctl print system/$(DAEMON_LABEL) >/dev/null 2>&1; then echo "ERROR: normal daemon remains loaded; refusing development bootstrap." >&2; exit 1; fi
+	@sudo launchctl bootstrap system $(LAUNCHD_DIR)/$(DAEMON_DEV_LABEL).plist
+	@if sudo launchctl print system/$(DAEMON_LABEL) >/dev/null 2>&1; then echo "ERROR: normal daemon loaded alongside development daemon." >&2; exit 1; fi
+	@sudo launchctl print system/$(DAEMON_DEV_LABEL)
+
+daemon-bootout:
+	@sudo launchctl bootout system/$(DAEMON_LABEL)
+
+daemon-bootout-dev:
+	@sudo launchctl bootout system/$(DAEMON_DEV_LABEL)
+
+daemon-status:
+	@sudo launchctl print system/$(DAEMON_LABEL)
+
+daemon-status-dev:
+	@sudo launchctl print system/$(DAEMON_DEV_LABEL)
+else
+daemon-bootstrap daemon-bootstrap-dev daemon-bootout daemon-bootout-dev daemon-status daemon-status-dev:
+	@echo "Daemon launchd targets are macOS-only."
 endif
 
 .PHONY: uninstall
@@ -135,8 +197,13 @@ help:
 	@echo "Standard targets:"
 	@echo "  all        Build Rust crate + macOS GUI"
 	@echo "  build      Build Rust crate only"
-	@echo "  dist       Create .app bundle + DMG (macOS only)"
+	@echo "  dist       Deferred release packaging (fails intentionally)"
+	@echo "  dist-dev   Create an ad-hoc signed local .app bundle + DMG"
 	@echo "  install    Install to /Applications (macOS) or \$$bindir"
+	@echo "  daemon-bootstrap      Load the normal daemon (exclusive)"
+	@echo "  daemon-bootstrap-dev  Load the development daemon (exclusive)"
+	@echo "  daemon-bootout[-dev]  Unload the exact matching daemon label"
+	@echo "  daemon-status[-dev]   Print the exact matching daemon label"
 	@echo "  uninstall  Remove installed files"
 	@echo "  clean      Remove build artifacts"
 	@echo "  distclean  clean + remove Makefile"

@@ -7,6 +7,21 @@ authors = ["Gabriele Baldassarre <gabriele@gabrielebaldassarre.com>"]
 [lib]
 crate-type = ["lib", "staticlib", "cdylib"]
 
+# Privileged launchd system daemon (root): IOKit seize + Mach XPC server.
+# macOS-only logic (guarded inside the bin); see
+# build/launchd/com.gabrielebaldassarre.override-hub.daemon.plist.
+[[bin]]
+name = "hagibis-daemon"
+path = "src/bin/hagibis-daemon.rs"
+
+# Unprivileged per-user agent (launchd Aqua session): XPC client to the
+# daemon, HID parse + dispatch + CGEvent inject, config owner + TOFU,
+# JSON-RPC NDJSON Unix socket for GUI/CLI. macOS-only logic (guarded inside
+# the bin); see build/launchd/com.gabrielebaldassarre.override-hub.agent.plist.
+[[bin]]
+name = "hagibis-agent"
+path = "src/bin/hagibis-agent.rs"
+
 # The anti-zombie safety net (IOKitManager Drop + catch_unwind in the engine
 # thread + catch_unwind at the FFI boundary) all depend on unwinding. Pin it
 # explicitly so a future `panic = "abort"` cannot silently reintroduce the
@@ -25,3 +40,10 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 ctrlc = "3"
+libc = "0.2"
+block2 = "0.6.2"
+
+# Windows binary resources (UAC manifest + VERSIONINFO) — host build tooling,
+# only pulled in for Windows-targeted builds.
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"

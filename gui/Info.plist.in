@@ -10,4 +10,5 @@
 <key>CFBundleVersion</key><string>@APP_VERSION@</string>
 <key>NSHumanReadableCopyright</key><string>Copyright 2026 Gabriele Baldassarre. Licensed under the MIT License.</string>
 <key>LSUIElement</key><true/>
+<key>LSMinimumSystemVersion</key><string>13.0</string>
 </dict></plist>

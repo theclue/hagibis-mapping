@@ -1,6 +1,6 @@
 ---
 title: "Windows Backend"
-description: "Windows-specific implementation of HID capture, input injection, foreground window detection, and global keyboard hook suppression"
+description: "Experimental, disabled Windows backend with fail-closed future pinned-identity capture"
 category: "modules"
 source_files:
   - "src/backend/windows/mod.rs"
@@ -8,25 +8,46 @@ source_files:
   - "src/backend/windows/inject.rs"
   - "src/backend/windows/focus.rs"
   - "src/backend/windows/ffi.rs"
+  - "src/backend/windows/eject.rs"
+  - "src/backend/windows/brightness.rs"
+  - "src/backend/windows/identity.rs"
 created: "2026-06-25"
-last_updated: "2026-06-30"
+last_updated: "2026-09-02"
 ---
 
-# Windows Backend
+# Windows Backend (disabled/experimental)
 
 ## Purpose
 
-Provides the Windows platform implementation for three core [backend](../modules/backend.md) traits: [HID report](../concepts/hid-protocol.md) interception (`HIDBackend`), synthetic input injection (`Injector`), and foreground application detection (`FocusQuery`). It uses Win32 APIs directly via raw FFI declarations rather than the `windows-rs` crate, keeping the dependency footprint minimal. The implementation covers keyboard/mouse/consumer-control HID capture through `RegisterRawInputDevices`, global keyboard event suppression through `SetWindowsHookEx(WH_KEYBOARD_LL)`, device removal detection through `WM_DEVICECHANGE` + `RegisterDeviceNotificationW`, input synthesis through `SendInput`, and process detection through the `GetForegroundWindow` → `OpenProcess` → `QueryFullProcessImageNameW` pipeline.
+The Windows backend is compile-tested but **disabled/experimental**. It is
+not a shipped mapping runtime. The Windows agent and daemon binaries are
+deterministic stubs that print an unsupported message and exit nonzero.
+Although the backend contains Win32 capture/injection code, the generic
+`HIDBackend::seize` implementation always fails closed, clears suppression
+state, and cannot activate untrusted suppression.
+
+The backend retains `seize_pinned` as an internal, tested future API. It is
+unreachable from the shipped runtime and requires exact VID/PID, usage,
+container, and interface identity. No VID/PID-only or coarse suppression path
+is supported.
+
+Before enabling Windows mapping, future work must add container/interface
+identity to the config, choose and implement the runtime owner (including the
+named-pipe transport), wire only the exact pinned path, and test capture and
+suppression on real hub hardware.
 
 ## Key Files
 
 | File | Role |
 |------|------|
-| `mod.rs` | Module root; re-exports the three public types |
-| `seize.rs` | `WinHIDManager` — RawInput HID capture, WH_KEYBOARD_LL hook, WM_DEVICECHANGE |
+| `mod.rs` | Module root; re-exports the compile-tested backend types |
+| `seize.rs` | Internal `WinHIDManager` — future pinned-only RawInput capture and fail-closed generic seizure |
 | `inject.rs` | `SendInputInjector` — keyboard, mouse, media, and system-event injection |
 | `focus.rs` | `Win32Focus` — foreground window and process name detection |
-| `ffi.rs` | Raw `extern "system"` FFI declarations for user32, kernel32, and device notification APIs |
+| `ffi.rs` | Raw `extern "system"` FFI declarations for user32, kernel32, advapi32, setupapi, hid, dxva2, and device-notification APIs |
+| `eject.rs` | CD-ROM media eject via `IOCTL_STORAGE_EJECT_MEDIA` (SystemEvent subtype 10) |
+| `brightness.rs` | Monitor brightness up/down via DXVA2 / DDC-CI (SystemEvent subtype 53) |
+| `identity.rs` | `query_hub_identity()` — SetupAPI `DEVPKEY_Device_ContainerId` + device instance path |
 
 ## Architecture
 
@@ -65,7 +86,9 @@ Implements the `HIDBackend` trait for intercepting HID reports from the hub devi
 | Method | Signature | Description |
 |--------|-----------|-------------|
 | `new` | `fn new() -> Self` | Creates an unseized manager with all fields null/empty |
-| `seize` | `fn seize(&mut self) -> Result<(), Error>` | Registers a message-only window, raw-input devices, a `WH_KEYBOARD_LL` global keyboard hook for event suppression, and a device notification for `WM_DEVICECHANGE` removal detection |
+| `seize` | `fn seize(&mut self) -> Result<(), Error>` | Always rejects generic activation, clears suppression state, and returns the deterministic disabled-runtime error |
+| `seize_pinned` | internal future API | Requires exact pinned container/interface identity; unreachable from shipped binaries and not a runtime feature claim |
+| `device_identity` | `fn device_identity(&self) -> &identity::DeviceIdentity` | Container-level identity recorded at the last `seize()` (`DEVPKEY_Device_ContainerId` GUID + device instance path; `None` fields on best-effort failures) |
 | `run_once` | `fn run_once(&mut self, timeout_ms: u32) -> Result<Option<Report>, Error>` | Drains pending `WM_INPUT` messages through the wndproc (populating the hub VK map for the hook), then pumps one general message and returns the first queued HID report |
 | `is_device_present` | `fn is_device_present(&self) -> bool` | Returns whether the hub is physically connected (set by `WM_DEVICECHANGE`) |
 | `release` | `fn release(&mut self)` | Uninstalls the `WH_KEYBOARD_LL` hook, clears the hub VK tracker, destroys the window, unregisters the window class, and clears global state |
@@ -82,7 +105,7 @@ Implements the `Injector` trait for synthesizing keyboard, mouse, media, and sys
 | `inject_key` | `fn inject_key(&self, vk: u16, down: bool) -> Result<(), Error>` | Presses or releases a virtual key via `SendInput` with `KEYBDINPUT` |
 | `inject_key_combo` | `fn inject_key_combo(&self, vk: u16, modifiers: u8) -> Result<(), Error>` | Sends a key combination: press modifiers (bitmask: 1=Ctrl, 2=Shift, 4=Alt, 8=Win), press+release main key, release modifiers in reverse |
 | `inject_media_key` | `fn inject_media_key(&self, key_type: u8) -> Result<(), Error>` | Presses and releases a media key mapped from `key_type`. Supported: 0=VolUp, 1=VolDown, 7=Mute, 16=PlayPause, 17=NextTrack, 18=PrevTrack. Unmapped types (2–6, 8–15, 19–23) return `Error::Inject` |
-| `inject_system_event` | `fn inject_system_event(&self, subtype: u16, data: i32) -> Result<(), Error>` | Triggers system events: sleep (`SetSuspendState`), restart/shutdown (`ExitWindowsEx`). Brightness (53) and eject (10) return `Error::Inject` with explicit messages |
+| `inject_system_event` | `fn inject_system_event(&self, subtype: u16, data: i32) -> Result<(), Error>` | Triggers system events: brightness (53) via `brightness::adjust` (DXVA2/DDC-CI), eject (10) via `eject::eject_media`, sleep (11) via `SetSuspendState`, restart (12)/shutdown (13) via `ExitWindowsEx`. 11–13 are gated on a runtime `ensure_shutdown_privilege()` check and fail with an explicit `Error::Inject` when the token lacks `SeShutdownPrivilege` (the `asInvoker` binary never triggers a UAC prompt) |
 | `inject_mouse_move` | `fn inject_mouse_move(&self, dx: f64, dy: f64) -> Result<(), Error>` | Moves the mouse cursor by relative delta via `MOUSEINPUT` with `MOUSEEVENTF_MOVE` |
 | `inject_mouse_click` | `fn inject_mouse_click(&self, btn: u8, _x: Option<f64>, _y: Option<f64>) -> Result<(), Error>` | Sends mouse down+up events for left (1), right (2), or middle (3) button |
 | `inject_mouse_scroll` | `fn inject_mouse_scroll(&self, dx: f64, dy: f64) -> Result<(), Error>` | Sends vertical scroll (`MOUSEEVENTF_WHEEL`, WHEEL_DELTA=120) and/or horizontal scroll (`MOUSEEVENTF_HWHEEL`) events |
@@ -95,6 +118,17 @@ Implements the `FocusQuery` trait for detecting the currently focused applicatio
 |--------|-----------|-------------|
 | `new` | `fn new() -> Self` | Creates a new focus query instance |
 | `focused_app` | `fn focused_app(&self) -> Option<FocusedApp>` | Returns the name and id of the foreground application by calling `GetForegroundWindow` → `GetWindowThreadProcessId` → `OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)` → `QueryFullProcessImageNameW`, extracting the file stem as the app name |
+
+### Device Identity (`identity.rs`)
+
+`query_hub_identity()` runs at seize time to record a stable container-level identity for the hub. It enumerates present `GUID_DEVCLASS_HIDCLASS` devices with SetupAPI (`SetupDiGetClassDevsW`/`SetupDiEnumDeviceInfo`), gates on the hub's known VID/PID read out of each `SPDRP_HARDWAREID` token (`vid_pid_from_hardware_id` → `is_known_hub`, the same `(0x05AC,0x029C)`/`(0x0C76,0x1710)` pairs the raw-input wndproc matches), then reads two properties into a `DeviceIdentity`:
+
+| Field | Source | Meaning |
+|-------|--------|---------|
+| `container_id` | `DEVPKEY_Device_ContainerId` (`SetupDiGetDevicePropertyW`) | Canonical lowercase GUID shared by **all HID interfaces of the one physical hub** — an interface-grained VID/PID can be spoofed per-subdevice, but the container GUID is a hardware-level handle |
+| `instance_id` | `SetupDiGetDeviceInstanceIdW` | SetupAPI device instance path (e.g. `HID\VID_05AC&...`) |
+
+Everything is best-effort: any failure yields `None` fields with a debug log and never errors. This identity work is future-only: the shipped Windows runtime is disabled/experimental and does not map or suppress. Before enabling it, config must carry safe pinned container/interface identity, a runtime owner and transport must be defined, and real hub hardware must be validated.
 
 ## Window Procedure and Message Loop
 
@@ -215,21 +249,23 @@ struct MOUSEINPUT {
 
 | Subtype | API | Description |
 |---------|-----|-------------|
-| 10 | Returns `Error::Inject("Eject is not implemented on Windows...")` | No equivalent API in user session |
-| 11 | `SetSuspendState(0, 0, 0)` | Sleep (not hibernate) |
-| 12 | `ExitWindowsEx(EWX_REBOOT \| EWX_FORCE, ...)` | Force restart |
-| 13 | `ExitWindowsEx(EWX_SHUTDOWN \| EWX_FORCE, ...)` | Force shutdown |
-| 53 | Returns `Error::Inject("brightness control is not implemented on Windows...")` | Deferred to v1.1: WMI/DXVA2 |
+| 10 | `IOCTL_STORAGE_EJECT_MEDIA` (`eject.rs`) | Eject — opens the first `DRIVE_CDROM` volume's `\\.\CdRomN` and issues the eject IOCTL; explicit `Error::Inject` when no CD-ROM is present/openable |
+| 11 | `SetSuspendState(0, 0, 0)` | Sleep (not hibernate); requires `SeShutdownPrivilege` |
+| 12 | `ExitWindowsEx(EWX_REBOOT \| EWX_FORCE, ...)` | Force restart; requires `SeShutdownPrivilege` |
+| 13 | `ExitWindowsEx(EWX_SHUTDOWN \| EWX_FORCE, ...)` | Force shutdown; requires `SeShutdownPrivilege` |
+| 53 | DXVA2 / DDC-CI (`brightness.rs`) | Brightness up/down — one step ≈ 10% of the monitor's range, driven by the `data` sign; requires `MC_CAPS_BRIGHTNESS` |
 
 ## Known Limitations
 
 ### Brightness Control (subtype 53)
 
-Windows does not expose a simple user-mode API for monitor brightness. The standard approaches — WMI (`WmiMonitorBrightnessMethods`) and DXVA2 (`GetMonitorBrightness`/`SetMonitorBrightness`) — require per-monitor enumeration and are deferred to v1.1. The engine returns `Error::Inject` with message `"brightness control is not implemented on Windows (deferred to v1.1: WMI/DXVA2)"`.
+Implemented via **DXVA2 / DDC-CI** (`GetPhysicalMonitorsFromHMONITOR` → `GetMonitorCapabilities`/`GetMonitorBrightness`/`SetMonitorBrightness`): the primary monitor's first physical monitor reporting `MC_CAPS_BRIGHTNESS` is stepped by ~10% of its range. This covers **external monitors** that speak VESA MCCS.
+
+**Remaining TODO** — the **WMI cascade** for built-in laptop panels (`WmiMonitorBrightnessMethods.WmiSetBrightness`) is not implemented: it needs a full COM `IWbemServices` client, judged out of proportion for this wave. Internal panels therefore return an explicit `Error::Inject` noting the missing WMI path.
 
 ### Eject (subtype 10)
 
-There is no Windows user-session API equivalent to macOS's `IOKit` media-eject call. The engine returns `Error::Inject` with message `"Eject is not implemented on Windows (no equivalent API in user session)"`.
+Implemented via `IOCTL_STORAGE_EJECT_MEDIA` (`eject.rs`): enumerates drives with `GetLogicalDrives`/`GetDriveTypeW`, maps a `DRIVE_CDROM` letter through `QueryDosDeviceW` (`D:` → `\Device\CdRomN`), opens `\\.\CdRomN`, and issues the eject IOCTL on the first reachable drive. With no optical drive present (the common modern case) it returns a descriptive `Error::Inject`.
 
 ### Unsupported Media Key Types
 
@@ -262,10 +298,15 @@ On macOS, the focused app ID is a bundle identifier (e.g. `com.apple.Safari`). O
 | `SendInput` | None | Synthetic keyboard, mouse, and media key injection |
 | `RegisterDeviceNotificationW` | None | USB device removal/arrival detection via `WM_DEVICECHANGE` |
 | `GetForegroundWindow` + `OpenProcess` + `QueryFullProcessImageNameW` | None | Foreground application detection |
+| `IOCTL_STORAGE_EJECT_MEDIA` | None (user session, `CreateFileW` on `\\.\CdRomN`) | Eject binding (subtype 10) |
+| DXVA2 `Get/SetMonitorBrightness` | None | Brightness binding (subtype 53, external DDC-CI monitors) |
+| `SetSuspendState` / `ExitWindowsEx` | `SeShutdownPrivilege` (enabled at runtime, not elevation) | Sleep/restart/shutdown — the `asInvoker` token only needs the privilege *enabled*; without it the binding returns an explicit error rather than prompting. Developer ID signing is still the next distribution step (macOS side) |
+
+The binaries ship an `asInvoker` UAC manifest + `VERSIONINFO` resource (embedded by `build.rs` via `winresource`), so the process runs un-elevated by default while still self-describing (product name, description, version) — the manifest also documents to tools/AV that the app is *not* attempting elevation.
 
 ### Contrast with macOS
 
-The security model is fundamentally different from macOS. On macOS, `kIOHIDOptionsTypeSeizeDevice` requires root privileges because it grants exclusive access to a kernel-level HID device. The macOS backend obtains these privileges via `AuthorizationExecuteWithPrivileges` in the GUI launcher.
+The security model is fundamentally different from macOS. On macOS, `kIOHIDOptionsTypeSeizeDevice` requires root privileges because it grants exclusive access to a kernel-level HID device. Since the [daemon + agent split](../components/daemon-agent.md) those privileges live in a dedicated root LaunchDaemon (`hagibis-daemon`) — the old `AuthorizationExecuteWithPrivileges` GUI-launcher path was **removed**.
 
 On Windows, there is no equivalent "exclusive device seizure" concept. Instead:
 
@@ -275,7 +316,9 @@ On Windows, there is no equivalent "exclusive device seizure" concept. Instead:
 
 3. **No kernel-level seizure** — Windows does not expose a user-mode API for exclusive HID device capture. The two-layer approach (RawInput + hook) provides equivalent functionality without elevation.
 
-The result: the Windows backend achieves the same "seize-then-inject" pattern as macOS, but through a fundamentally different privilege model that never requires Administrator rights.
+This is a future-only design note, not a shipped capability: the Windows
+runtime remains disabled until its safe pinned container/interface identity,
+owner, transport, and hardware validation work is complete.
 
 ## Security Considerations
 
@@ -301,7 +344,7 @@ The result: the Windows backend achieves the same "seize-then-inject" pattern as
 
 **Threat**: Security software flags the engine as malware due to its global keyboard hook installation.
 
-**Mitigation**: The hook is expected and intentional — it is the documented mechanism for suppressing hub-originated keyboard events. The hook is transparent: it only suppresses VK codes that the hub recently emitted, and passes all other keyboard events through to `CallNextHookEx`. Future work includes adding a UAC manifest with publisher name and version-info resource (`VERSIONINFO`) to the binary to reduce heuristic false positives.
+**Mitigation**: The hook is expected and intentional — it is the documented mechanism for suppressing hub-originated keyboard events. The hook is transparent: it only suppresses VK codes that the hub recently emitted, and passes all other keyboard events through to `CallNextHookEx`. To blunt heuristic false positives, the binaries now embed an **`asInvoker` UAC manifest + `VERSIONINFO` resource** (product name, description, version, built via `build.rs`/`winresource`) — the manifest makes it explicit the app does **not** request elevation, and the resource strings identify the publisher. Developer ID / Authenticode signing (still pending) is the remaining step.
 
 ### Race on release() During Hook Callback
 
@@ -330,11 +373,14 @@ Window destruction also implicitly releases any device notifications registered 
 
 ## FFI Bindings
 
-The `ffi.rs` file contains raw `extern "system"` declarations across three Windows DLLs:
+The `ffi.rs` file contains raw `extern "system"` declarations across six Windows DLLs (import libs declared via `#[link]` attributes here rather than in `build.rs`):
 
-- **user32.dll**: `SendInput`, `GetForegroundWindow`, `GetWindowThreadProcessId`, `RegisterRawInputDevices`, `GetRawInputData`, `GetRawInputDeviceInfoW`, `SetWindowsHookExW`, `UnhookWindowsHookEx`, `CallNextHookEx`, `GetModuleHandleW`, `RegisterDeviceNotificationW`, `UnregisterDeviceNotification`, window class registration, message pumping, `DefWindowProcW`, `ExitWindowsEx`.
-- **kernel32.dll**: `OpenProcess`, `QueryFullProcessImageNameW`, `CloseHandle`, `SetSuspendState`.
-- **hid.dll**: (available but unused in current code path).
+- **user32.dll**: `SendInput`, `GetForegroundWindow`, `GetWindowThreadProcessId`, `RegisterRawInputDevices`, `GetRawInputData`, `GetRawInputDeviceInfoW`, `SetWindowsHookExW`, `UnhookWindowsHookEx`, `CallNextHookEx`, `GetModuleHandleW`, `MonitorFromPoint`, `ExitWindowsEx`, window class registration, message pumping, `DefWindowProcW`.
+- **kernel32.dll**: `OpenProcess`, `QueryFullProcessImageNameW`, `CloseHandle`, `GetLastError`, `GetCurrentProcessToken`, `GetLogicalDrives`, `GetDriveTypeW`, `QueryDosDeviceW`, `CreateFileW`, `DeviceIoControl` (the eject path). `SetSuspendState` (PowrProf) sits in a no-explicit-link block beside these; `RegisterDeviceNotificationW`/`UnregisterDeviceNotification` are declared in the setupapi/hid block but really import from user32 — both resolve via the toolchain's default Windows import set.
+- **setupapi.dll**: `SetupDiGetClassDevsW`, `SetupDiEnumDeviceInfo`, `SetupDiGetDeviceRegistryPropertyW`, `SetupDiGetDevicePropertyW`, `SetupDiGetDeviceInstanceIdW`, `SetupDiDestroyDeviceInfoList` (`identity.rs`).
+- **advapi32.dll**: `OpenProcessToken`, `LookupPrivilegeValueW`, `AdjustTokenPrivileges` (`ensure_shutdown_privilege`).
+- **dxva2.dll**: `GetNumberOfPhysicalMonitorsFromHMONITOR`, `GetPhysicalMonitorsFromHMONITOR`, `GetMonitorCapabilities`, `GetMonitorBrightness`, `SetMonitorBrightness`, `DestroyPhysicalMonitors` (`brightness.rs`).
+- **hid.dll**: linked (shares the setupapi import block) but not called in the current code path.
 
 All types use `#[repr(C)]` layout and manual type aliases (`HANDLE`, `HWND`, `DWORD`, etc.) with `non_camel_case_types`, `non_upper_case_globals`, and `non_snake_case` allow attributes.
 

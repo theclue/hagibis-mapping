@@ -46,6 +46,8 @@ pub fn default_config_toml() -> String {
 #
 # ═══════════════════════════════════════════════════════════════════════════════
 
+schema_version = 2
+
 # ── Device identification (whitelist) ────────────────────────────────────────
 # Three interfaces are seized:
 #   1. Hub Interface 0  — keyboard (button combos)
@@ -55,6 +57,15 @@ pub fn default_config_toml() -> String {
 # Each [[device.seize]] uses the hub's VID:PID (0x05AC:0x029C) but targets
 # a different HID usage page/collection. The audio chip uses a different
 # VID:PID pair (0x0C76:0x1710).
+#
+# Each entry carries a [device.seize.identity] block (TOFU):
+#   trust         = "pinned" | "pending" | "blocked" (case-insensitive)
+#   serial        = optional USB serial-number pin   (set once pinned)
+#   location_id   = optional USB location pin, hex "0x…" or decimal
+#   product       = optional product-string pin
+# "pending" and legacy entries are observation-only. Use the explicit CLI
+# discovery workflow to pin or block an observed interface.
+# "blocked" prevents runtime seizure even on a VID/PID/usage match.
 
 [device]
 
@@ -64,17 +75,27 @@ product_id = "0x029C"
 usage_page = 1      # Generic Desktop
 usage = 6           # Keyboard
 
+[device.seize.identity]
+trust = "pending"
+
 [[device.seize]]
 vendor_id = "0x05AC"
 product_id = "0x029C"
 usage_page = 12     # Consumer
 usage = 1           # Consumer Control
 
+[device.seize.identity]
+trust = "pending"
+
 [[device.seize]]
 vendor_id = "0x0C76"
 product_id = "0x1710"
 usage_page = 12     # Consumer
 usage = 1           # Consumer Control
+
+[device.seize.identity]
+trust = "pending"
+product = "UC-1102AG"
 
 # ── Default key bindings ────────────────────────────────────────────────────
 # These apply when no per-app profile matches.
@@ -141,7 +162,7 @@ loglevel = "debug"
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::types::{Config, TargetEvent};
+    use crate::config::types::{Config, TargetEvent, Trust};
 
     fn parsed() -> Config {
         toml::from_str::<Config>(&default_config_toml())
@@ -173,6 +194,50 @@ mod tests {
         let third = &config.device.seize[2];
         assert_eq!(third.vendor_id, "0x0C76");
         assert_eq!(third.product_id, "0x1710");
+        assert_eq!(
+            third.identity.as_ref().unwrap().product.as_deref(),
+            Some("UC-1102AG")
+        );
+    }
+
+    #[test]
+    fn default_config_entries_are_tofu_pending_not_pinned() {
+        let config = parsed();
+        for entry in &config.device.seize {
+            let ident = entry.identity.as_ref().unwrap_or_else(|| {
+                panic!(
+                    "{}:{} missing identity block",
+                    entry.vendor_id, entry.product_id
+                )
+            });
+            assert_eq!(
+                ident.trust,
+                Trust::Pending,
+                "default entries must ship TOFU-pending"
+            );
+            assert_eq!(ident.serial, None, "no pins in shipped defaults");
+            assert_eq!(ident.location_id, None);
+            if entry.vendor_id == "0x0C76" {
+                assert_eq!(ident.product.as_deref(), Some("UC-1102AG"));
+            } else {
+                assert_eq!(ident.product, None);
+            }
+        }
+    }
+
+    #[test]
+    fn default_config_has_current_schema_and_product_identity() {
+        let config = parsed();
+        assert_eq!(config.schema_version, Config::CURRENT_SCHEMA_VERSION);
+        assert_eq!(
+            config.device.seize[2]
+                .identity
+                .as_ref()
+                .unwrap()
+                .product
+                .as_deref(),
+            Some("UC-1102AG")
+        );
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! resolve, exercising only the public API (which accepts explicit paths, so
 //! no production code changes were needed).
 
-use hagibis_hub_mapper::config::manager;
 use hagibis_hub_mapper::config::TargetEvent;
+use hagibis_hub_mapper::config::manager;
 use hagibis_hub_mapper::engine::key_mapper::ConfigKeyMapper;
 
 #[test]
@@ -34,7 +34,11 @@ fn end_to_end_config_roundtrip_and_resolve() {
 
     // 5. Resolve: the effective mapping must reflect the modified binding.
     let mapping = ConfigKeyMapper::resolve(&loaded, None);
-    match mapping.button_top_left.as_ref().expect("button_top_left should be set") {
+    match mapping
+        .button_top_left
+        .as_ref()
+        .expect("button_top_left should be set")
+    {
         TargetEvent::Keyboard { binding, .. } => assert_eq!(binding, "Cmd+N"),
         other => panic!("expected Keyboard binding, got {:?}", other),
     }

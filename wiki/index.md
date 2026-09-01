@@ -30,6 +30,7 @@
 ## Components
 | Page | Description | Last Updated |
 |------|-------------|-------------|
+| [Daemon + Agent Split](./components/daemon-agent.md) | Privileged macOS hub-seizer daemon and per-user input-mapping agent: XPC flow, TOFU trust, anti-zombie lifecycle and the first-use seize gate | 2026-09-01 |
 | [Swift GUI](./components/swift-gui.md) | macOS menu-bar application for Hagibis hub binding configuration and live monitoring | 2026-06-25 |
 
 ## Concepts

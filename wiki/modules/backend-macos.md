@@ -1,6 +1,6 @@
 ---
 title: "macOS Backend"
-description: "HID seizure, input injection, and focus query for macOS via IOKit, CoreGraphics, and AppKit"
+description: "HID seizure and raw-report capture, input injection, and focus query for macOS via IOKit, CoreGraphics, and AppKit — consumed by the privileged daemon (seize) and the per-user agent (inject/focus)"
 category: "modules"
 source_files:
   - "src/backend/macos/mod.rs"
@@ -9,11 +9,8 @@ source_files:
   - "src/backend/macos/focus.rs"
   - "src/backend/macos/ffi.rs"
   - "src/backend/macos/nsevent_helper.m"
-  - "gui/bridge.h"
-  - "gui/elevate.c"
-  - "src/ffi.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # macOS Backend
@@ -24,23 +21,26 @@ The macOS backend provides platform-specific implementations for the three core
 [backend](../modules/backend.md) traits (HIDBackend, Injector, FocusQuery) on macOS. It owns the device
 seizure via IOKit with exclusive-access flags, injects keyboard and mouse input
 via CoreGraphics Quartz Event Services, and queries the frontmost application
-via AppKit's NSWorkspace. A companion [C FFI layer](../modules/ffi.md) (in `src/ffi.rs` and
-`gui/bridge.h`) exposes the engine lifecycle to native GUI frontends written in
-Swift, C#, or any language with C ABI support.
+via AppKit's NSWorkspace. Since the [daemon + agent split](../components/daemon-agent.md) the
+three traits serve **two different processes**: the daemon runs
+`IOKitManager::seize_with_raw` as root and forwards raw report bytes, while
+the per-user agent uses `CGEventInjector` and `NSWorkspaceFocus` (plus the
+ObjC `nsevent_helper.m` media/system-event pathway) to inject and query focus.
+The old global C FFI bridge for in-process GUI embedding (`src/ffi.rs` engine
+lifecycle, `gui/bridge.h`) and the root elevation shim (`gui/elevate.c`,
+`AuthorizationExecuteWithPrivileges`) are **gone** — GUI and CLI are socket
+clients of the agent.
 
 ## Key Files
 
 | File | Role |
 |------|------|
 | `src/backend/macos/mod.rs` | Module root — re-exports `IOKitManager`, `CGEventInjector`, `NSWorkspaceFocus` |
-| `src/backend/macos/seize.rs` | `IOKitManager` — IOHIDManager-based exclusive device seizure |
+| `src/backend/macos/seize.rs` | `IOKitManager` — IOHIDManager-based exclusive device seizure (parsed-report and raw-capture paths), `SeizeMatch` / `build_match_array` |
 | `src/backend/macos/inject.rs` | `CGEventInjector` — CGEvent-based keyboard, mouse, media-key injection |
 | `src/backend/macos/focus.rs` | `NSWorkspaceFocus` — frontmost application query via ObjC bridge |
 | `src/backend/macos/ffi.rs` | Raw FFI declarations for IOKit, CoreFoundation, CoreGraphics, and NSEvent helpers |
 | `src/backend/macos/nsevent_helper.m` | ObjC helpers for media-key/system-event injection and workspace focus |
-| `src/ffi.rs` | Global C FFI bridge — engine lifecycle, status, config (STATUS/ENGINE/CONFIG statics) |
-| `gui/bridge.h` | C header declaring the FFI functions consumed by GUI frontends |
-| `gui/elevate.c` | Privilege elevation via AuthorizationExecuteWithPrivileges |
 
 ## Architecture
 
@@ -52,21 +52,20 @@ graph LR
         NSWorkspaceFocus["NSWorkspaceFocus<br/>(focus.rs)"]
         FFI["FFI Bindings<br/>(ffi.rs + nsevent_helper.m)"]
     end
+    DM["hagibis-daemon<br/>(root)"] --> IOKitManager
+    AG["hagibis-agent<br/>(per-user)"] --> CGEventInjector
+    AG --> NSWorkspaceFocus
     IOKitManager --> ffi_rs["src/backend/macos/ffi.rs"]
-    IOKitManager --> nsevent["nsevent_helper.m"]
-    CGEventInjector --> ffi_rs
-    CGEventInjector --> nsevent
+    CGEventInjector --> nsevent["nsevent_helper.m"]
     NSWorkspaceFocus --> nsevent
-    CRATE_FFI["src/ffi.rs<br/>(global engine FFI)"] --> IOKitManager
-    CRATE_FFI --> CGEventInjector
-    CRATE_FFI --> NSWorkspaceFocus
 ```
 
 Three concrete structs each implement one of the platform-abstracted backend
 traits. An ObjC helper file provides operations that require the AppKit runtime
-(media keys, system events, frontmost application). A separate global FFI layer
-in `src/ffi.rs` owns the engine thread and exposes C-callable lifecycle
-functions to GUI frontends.
+(media keys, system events, frontmost application). The consumers are split:
+`IOKitManager` is instantiated only by the privileged daemon; the injector and
+focus query only by the unprivileged agent (both processes link the same
+crate).
 
 ## IOKitManager (HIDBackend)
 
@@ -84,23 +83,27 @@ pub struct IOKitManager {
     removal_ctx_ptr: *const AtomicBool,
     device_present: Arc<AtomicBool>,
     running: Arc<Mutex<bool>>,
+    raw_ctx_ptr: *const RawCollectorCtx,
 }
 ```
 
 Constructed via `IOKitManager::new()`, which initialises all fields to null or
 default values. The manager pointer and context pointers are populated during
-`seize()`.
+`seize()` / `seize_with_raw()`.
 
 ### Seize
 
-`seize()` performs the following sequence:
+`seize()` (the classic `HIDBackend` path, retained for tests/dev) is not the
+agent runtime admission path; runtime seizure is performed by the daemon only
+after a fresh `seize_set` of complete Pinned entries. Its direct test/dev path
+performs the following sequence:
 
 1. Calls `IOHIDManagerCreate` to create the manager.
 2. Schedules the manager on the current thread's CFRunLoop via `IOHIDManagerScheduleWithRunLoop`.
-3. Builds a matching array via `build_seize_array()` targeting three device profiles:
+3. Builds a matching array via `build_seize_array()`/`build_match_array(&hub_seize_matches())` targeting three device profiles:
    - `{ VendorID: 0x05AC, ProductID: 0x029C, UsagePage: 1, Usage: 6 }` (hub HID controller — keyboard)
    - `{ VendorID: 0x05AC, ProductID: 0x029C, UsagePage: 12, Usage: 1 }` (hub HID controller — consumer)
-   - `{ VendorID: 0x0C76, ProductID: 0x1710, UsagePage: 12, Usage: 1 }` (audio chip — consumer)
+   - `{ VendorID: 0x0C76, ProductID: 0x1710, UsagePage: 12, Usage: 1, Product: "UC-1102AG" }` (audio chip — consumer; the *external* hub pair additionally carries a Product-string key as a defense-in-depth match)
 4. Passes the matching array to `IOHIDManagerSetDeviceMatchingMultiple`.
 5. Opens the manager with `kIOHIDOptionsTypeSeizeDevice` (value `1`) — this grants
    exclusive access and prevents other processes from receiving events from the device.
@@ -108,6 +111,32 @@ default values. The manager pointer and context pointers are populated during
    `IOHIDManagerRegisterInputReportCallback`.
 7. Registers the device removal callback (`device_removal_callback`) with
    `IOHIDManagerRegisterDeviceRemovalCallback`.
+
+### Raw capture path (`seize_with_raw` — production)
+
+The privileged daemon uses `seize_with_raw(&mut self, matches: &[SeizeMatch], collector: Arc<RawCollectorCtx>)`:
+the same open-with-seize machinery, but the input-report callback pushes
+**verbatim** byte reports (into a bounded sink) instead of parsing them:
+
+- `SeizeMatch { vid, pid, usage_page, usage, product: Option<String> }` — plain
+  ints + optional product string so the daemon's policy layer can validate
+  tuples without touching CoreFoundation; `build_match_array` turns them into
+  4-key or 5-key CF dictionaries (empty set → `Error::Seize`).
+- `RawHidReport { location_id, vid, pid, report_id, data, ts_ns }` — one
+  forwarded report; `kIOHIDLocationIDKey` of the origin device is captured
+  (0 = unresolved), plus a unix-nanosecond capture timestamp. Device identity
+  is snapshotted at *attach* time (`DeviceIdentity` map) because the report
+  hot path must not call IOKit property APIs.
+- `RawCollectorCtx` — `Mutex<VecDeque<RawHidReport>>` queue capped at 4096
+  reports (overflow drops the oldest and increments `lost_count`), drained by
+  the daemon's worker after each run-loop pump slice (`drain()` FIFO,
+  `lost_count()` exposed for counters).
+
+Runtime admission is stricter than raw discovery: only complete `Pinned`
+configuration entries are sent by the agent in `seize_set`. Pending and Legacy
+entries remain observation-only until the explicit CLI discovery workflow pins
+them. Product and optional serial are checked with the authoritative interface
+identity; serial-less devices retain residual spoofing risk.
 
 ### Run Loop and Polling
 
@@ -152,19 +181,26 @@ so a normal stop followed by this drop is a no-op.
 Because `release()` uses `CFRunLoopGetCurrent()`, it must run on the same thread
 that called `seize()`.
 
-### [HID Report](../concepts/hid-protocol.md) Callback (`hid_report_collector`)
+### [HID Report](../concepts/hid-protocol.md) Callbacks
 
-The `unsafe extern "C"` callback receives raw report bytes from IOKit, logs
-them, parses them via `crate::hid::parser::parse`, and pushes the resulting
-`Report` into the shared `VecDeque<Report>` behind a mutex.
+Two collector shapes share the IOKit input-report callback slot:
+
+- `hid_report_collector` (classic path) — receives raw report bytes from IOKit,
+  logs them, parses them via `crate::hid::parser::parse`, and pushes the
+  resulting `Report` into the shared `VecDeque<Report>` behind a mutex.
+- `hid_raw_report_collector` (+ `device_attached_raw` / `device_detached_raw`
+  for the identity map) — raw path used by the daemon: appends a
+  `RawHidReport` to the `RawCollectorCtx` sink without parsing.
 
 ### Matching Dictionary Builders
 
 Private helper functions construct CF container objects:
 - `cf_string(s)` — creates a `CFStringRef` from a Rust string.
 - `cf_number(v)` — creates a `CFNumberRef` (SInt32) from an i32.
-- `cf_dict(vid, pid, up, u)` — creates a `CFDictionaryRef` with keys
+- `cf_dict_4(vid, pid, up, u)` — creates a `CFDictionaryRef` with keys
   VendorID, ProductID, PrimaryUsagePage, PrimaryUsage.
+- `cf_dict_5(... product)` — same plus `kIOHIDProductKey` (external-hub
+  defense-in-depth; see the enumeration-order caveat in `hub_seize_matches`).
 
 All helpers release their intermediate CF objects after the parent container
 is created, relying on CF's standard `kCFType*CallBacks` to retain the
@@ -308,85 +344,25 @@ constants for three frameworks:
 - Mouse button constants: left (0), right (1), center (2)
 - Scroll units: line (1), pixel (0)
 
-## Global C FFI Bridge (`src/ffi.rs`)
+## Consumers & the Privilege Split
 
-The global FFI layer owns the engine thread, live config, and status reporting.
-It is separate from the platform-specific raw FFI bindings.
+The old global C FFI bridge (`src/ffi.rs` engine lifecycle: `hagibis_start` /
+`hagibis_stop` / `hagibis_status_json` / `hagibis_*_config_json`) and the GUI
+root-elevation shim (`gui/elevate.c`,
+`AuthorizationExecuteWithPrivileges`) have been **removed** together with
+`gui/bridge.h`: the GUI never embeds the engine and never elevates. `src/ffi.rs`
+now only holds the crate-private `real_home()` helper (config/log/socket path
+resolution that copes with a root-launched context).
 
-### Global State
+Who instantiates what:
 
-Three `static Mutex` globals:
-- `ENGINE: Mutex<Option<Engine>>` — holds the engine thread handle, stop flag,
-  and finished flag.
-- `CONFIG: Mutex<Option<Config>>` — live config that the engine reads on every
-  poll cycle; reloaded without restarting device seizure.
-- `STATUS: Mutex<Status>` — JSON-serialisable engine status (running, seized,
-  consumer state, keyboard state, focused app, mapped action labels, error).
+| Struct | Instantiated by | Process privilege |
+|--------|-----------------|-------------------|
+| `IOKitManager` (raw path) | `hagibis-daemon` worker thread | root (LaunchDaemon, system domain) |
+| `CGEventInjector` + `nsevent_helper.m` | `hagibis-agent` pipeline thread | console user (Aqua LaunchAgent) |
+| `NSWorkspaceFocus` | `hagibis-agent` (and agent RPC) | console user |
 
-All mutex access uses `unwrap_or_else(|e| e.into_inner())` to recover from
-poisoned mutexes.
-
-### FFI Guard
-
-Every exported C function goes through `ffi_guard(default, f)`, which wraps the
-implementation in `std::panic::catch_unwind`:
-
-```rust
-fn ffi_guard<T>(default: T, f: impl FnOnce() -> T) -> T {
-    match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
-        Ok(v) => v,
-        Err(_) => {
-            logging::error_log("ffi", "panic caught at FFI boundary");
-            default
-        }
-    }
-}
-```
-
-This ensures that a Rust panic never unwinds across a C call frame, which would
-be undefined behaviour.
-
-### Exported Functions
-
-| Function | Signature | Purpose |
-|----------|-----------|---------|
-| `hagibis_start` | `() -> i32` | Creates engine thread, seizes device, enters poll loop. Returns 0 on success, -1 on failure. |
-| `hagibis_stop` | `() -> ()` | Signals stop flag, joins engine thread, releases device. |
-| `hagibis_is_running` | `() -> i32` | Returns 1 if the engine thread is alive and not finished. |
-| `hagibis_status_json` | `(char*, i32) -> i32` | Writes JSON status into buffer. Returns bytes written or 0. |
-| `hagibis_config_json` | `(char*, i32) -> i32` | Writes JSON config into buffer. Returns bytes written or 0. |
-| `hagibis_save_config_json` | `(const char*) -> i32` | Parses JSON, saves to disk, updates live CONFIG. |
-| `hagibis_reload_config` | `() -> i32` | Reloads [config.toml](../config/config-toml.md) from disk into live CONFIG. |
-| `hagibis_log` | `(i32, const char*, const char*) -> ()` | Writes a log entry at the given level. |
-
-### Engine Loop
-
-The engine loop (called inside a `std::thread::spawn`) alternates between two
-states:
-
-- **SEEKING** — Attempts `seize_backend.seize()` every 500ms until successful.
-- **ACTIVE** — Polls `seize_backend.run_once(50)` (50ms timeout), dispatches
-  parsed HID reports via `ConfigKeyMapper` and `Dispatcher`, tracks keyboard and
-  consumer state in STATUS, checks `is_device_present()` on macOS. Transitions
-  back to SEEKING on device unplug or error.
-
-The engine thread itself wraps the loop body in `catch_unwind` so that a panic
-in the inner loop is caught, the device is released via `Drop`, and the engine
-thread terminates cleanly.
-
-## Privilege Elevation (`gui/elevate.c`)
-
-```c
-int hagibis_elevate(const char *path)
-```
-
-Uses `AuthorizationCreate` and `AuthorizationExecuteWithPrivileges` (deprecated
-since macOS 10.15) to re-launch the GUI executable at `path` with root
-privileges, passing `"--elevated"` as an argument. This is needed because
-`kIOHIDOptionsTypeSeizeDevice` requires root access. The function does not
-block — the child process runs asynchronously.
-
-The deprecation warning is explicitly suppressed with a clang pragma:
-```c
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-```
+The injection/focus side additionally requires a WindowServer connection in the
+agent's session: `agent::run` calls `NSApplicationLoad()` — the launchd
+counterpart of the implicit bootstrap a Terminal-launched CLI used to get.
+Full design, XPC protocol and trust model: [Daemon + Agent Split](../components/daemon-agent.md).

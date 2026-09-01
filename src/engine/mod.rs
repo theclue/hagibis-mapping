@@ -18,13 +18,34 @@ pub(crate) mod test_util {
 
     #[derive(Debug, Clone, PartialEq)]
     pub(crate) enum Call {
-        Key { vk: u16, down: bool },
-        Combo { vk: u16, modifiers: u8 },
-        Media { key_type: u8 },
-        System { subtype: u16, data: i32 },
-        MouseMove { dx: f64, dy: f64 },
-        MouseClick { button: u8, x: Option<f64>, y: Option<f64> },
-        MouseScroll { dx: f64, dy: f64 },
+        Key {
+            vk: u16,
+            down: bool,
+        },
+        Combo {
+            vk: u16,
+            modifiers: u8,
+        },
+        Media {
+            key_type: u8,
+        },
+        System {
+            subtype: u16,
+            data: i32,
+        },
+        MouseMove {
+            dx: f64,
+            dy: f64,
+        },
+        MouseClick {
+            button: u8,
+            x: Option<f64>,
+            y: Option<f64>,
+        },
+        MouseScroll {
+            dx: f64,
+            dy: f64,
+        },
     }
 
     #[derive(Default)]
@@ -57,7 +78,10 @@ pub(crate) mod test_util {
             if *self.fail.borrow() {
                 return Err(mock_error());
             }
-            self.calls.borrow_mut().push(Call::Key { vk: virtual_key, down });
+            self.calls.borrow_mut().push(Call::Key {
+                vk: virtual_key,
+                down,
+            });
             Ok(())
         }
 
@@ -65,7 +89,10 @@ pub(crate) mod test_util {
             if *self.fail.borrow() {
                 return Err(mock_error());
             }
-            self.calls.borrow_mut().push(Call::Combo { vk: virtual_key, modifiers });
+            self.calls.borrow_mut().push(Call::Combo {
+                vk: virtual_key,
+                modifiers,
+            });
             Ok(())
         }
 
@@ -102,7 +129,9 @@ pub(crate) mod test_util {
             if *self.fail.borrow() {
                 return Err(mock_error());
             }
-            self.calls.borrow_mut().push(Call::MouseClick { button, x, y });
+            self.calls
+                .borrow_mut()
+                .push(Call::MouseClick { button, x, y });
             Ok(())
         }
 
