@@ -5,7 +5,7 @@ category: "modules"
 source_files:
   - "src/tui.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Terminal UI
@@ -29,7 +29,7 @@ graph LR
     TUI["Terminal UI"] --> HID["HID (Report / KeyboardReport)"]
 ```
 
-- Internal: depends on `crate::hid` for the `Report` and `KeyboardReport` types used in `TuiState::update()`.
+- Internal: depends on the [HID Report Layer](./hid.md) for the `Report` and `KeyboardReport` types used in `TuiState::update()`.
 - External: none — all rendering is done via inline ANSI escape strings.
 
 ## Public API

@@ -13,8 +13,13 @@ protocol below is independently versioned at **1.1**.
 
 - One JSON object per line, UTF-8, terminated by `\n`.
 - Readers MUST skip blank / whitespace-only lines (keep-alives tolerated).
-- A stream endpoint (Unix socket today; Windows named pipe later) carries all
-  three frame types in both directions.
+- A stream endpoint carries all three frame types in both directions:
+  - macOS/Unix: Unix socket `~/Library/Application Support/override-hub/agent.sock`
+    (mode 0600, peer-uid checked).
+  - Windows: named pipe `\\.\pipe\com.gabrielebaldassarre.override-hub.agent`
+    (byte mode, ACL `D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GA;;;IU)` — SYSTEM,
+    Administrators, interactive user). Same NDJSON 1.0 frames; the Rust
+    `StreamTransport` trait (`src/protocol.rs`) abstracts both.
 - End-of-stream (EOF) means the peer is gone; clients should reconnect and
   re-run the handshake.
 
@@ -133,8 +138,9 @@ additive NDJSON socket protocol above. A transport-authenticated connection
 must first send exactly `{"type":"hello","id":N,"proto":"1.1"}`; no
 lifecycle, status, or report traffic is accepted before the matching successful
 `hello_reply`. Requests and replies use exact IDs and bounded schemas. Raw HID
-reports are capped at 4096 bytes and seize configuration is bounded before
- allocation. Raw reports include canonical identity
+reports are capped at 4096 bytes and the seize configuration string is bounded
+at 4096 bytes before allocation (the daemon checks `xpc_string_get_length`
+before copying it). Raw reports include canonical identity
  `0xvvvv:0xpppp:0xwwww:0xuuuu:0xllllllll`, product, and optional serial. The
  unsigned development admission path is disabled by default and
  is enabled only by the explicit daemon flag in a development launch. TrustPin

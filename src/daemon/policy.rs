@@ -53,12 +53,16 @@ fn allowed_usage(page: u64, usage: u64) -> bool {
 
 /// Validate an agent-supplied config against the compiled allowlist.
 ///
-/// Returns the concrete `Vec<SeizeMatch>` to apply; an empty vec means
-/// "stop seizing", which is allowed. Errors are self-contained strings
-/// safe to echo back over XPC.
+/// Returns the concrete `Vec<SeizeMatch>` to apply. An EMPTY match set is
+/// rejected here (the only caller, the daemon's `seize_set` handler, treats
+/// empty as ambiguous): the agent stops the seize via the dedicated `release`
+/// RPC instead. Errors are self-contained strings safe to echo back over XPC.
 pub fn validate_seize_config(json: &str) -> Result<Vec<PinnedSeizeMatch>, String> {
     let cfg: SeizeConfig =
         serde_json::from_str(json).map_err(|e| format!("config parse error: {e}"))?;
+    if cfg.matches.is_empty() {
+        return Err("empty match set — use release instead".to_string());
+    }
     if cfg.matches.len() > MAX_MATCHES {
         return Err(format!("too many matches (max {MAX_MATCHES})"));
     }
@@ -138,8 +142,11 @@ mod tests {
     }
 
     #[test]
-    fn empty_set_is_allowed_stop_command() {
-        assert!(validate_seize_config(&cfg("[]")).unwrap().is_empty());
+    fn empty_set_is_rejected_use_release_instead() {
+        // Aligned with the daemon's seize_set handler: stopping the seize is
+        // the dedicated `release` RPC, an empty set is ambiguous and refused.
+        let e = validate_seize_config(&cfg("[]")).unwrap_err();
+        assert!(e.contains("empty"), "{e}");
     }
 
     #[test]

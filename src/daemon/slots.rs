@@ -2,6 +2,12 @@
 //!
 //! Admission owns a `Pending` handle.  Only an exact promotion can move that
 //! handle to `Established`; the table never performs cancellation or release.
+//!
+//! Capacity is split in two: an entry holding only a *pending* (pre-hello,
+//! still unauthenticated) owner is recyclable by a different uid, while an
+//! entry with an *established* owner is never evicted. A new uid is refused
+//! (`Admit::Full`) only when every entry is established — so pending squatters
+//! can never lock out the real console agent.
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admit<Conn> {
@@ -72,18 +78,19 @@ impl<Conn> SlotTable<Conn> {
     }
 
     fn generation(&mut self) -> u64 {
-        self.next_generation = self
-            .next_generation
-            .checked_add(1)
-            .expect("generation exhausted");
+        // Saturating: u64 exhaustion is theoretical; capping beats panicking in
+        // a root daemon (a repeated MAX generation is still exact-matched).
+        self.next_generation = self.next_generation.saturating_add(1);
         self.next_generation
     }
 
     /// Create a pending owner. A reconnect may replace only pending ownership.
+    #[cfg(test)]
     pub fn admit_pending(&mut self, uid: u32, conn: Conn) -> Result<Admission<Conn>, Admit<Conn>> {
         self.admit_pending_until(uid, conn, None)
     }
 
+    #[cfg(test)]
     pub fn admit_pending_until(
         &mut self,
         uid: u32,
@@ -122,8 +129,25 @@ impl<Conn> SlotTable<Conn> {
                 identity,
             });
         }
-        let Some(index) = self.entries.iter().position(Option::is_none) else {
+        // New uid: take a free entry, else recycle a pending-only entry.
+        // Pending-only owners are pre-hello and unauthenticated, so replacing
+        // them is safe (the caller cancels the old conn via `replaced_pending`);
+        // entries with an established owner are never evicted — if every entry
+        // is established the table is full and the newcomer is rejected.
+        let recycled = self
+            .entries
+            .iter()
+            .position(|e| e.as_ref().is_some_and(|x| x.established.is_none()));
+        let Some(index) = self.entries.iter().position(Option::is_none).or(recycled) else {
             return Err(Admit::Full);
+        };
+        let replaced_pending = match self.entries[index].as_mut() {
+            Some(entry) => {
+                let old = entry.pending.take().map(|o| o.conn);
+                entry.pending_expires_at = None;
+                old
+            }
+            None => None,
         };
         self.entries[index] = Some(Entry {
             uid,
@@ -138,12 +162,13 @@ impl<Conn> SlotTable<Conn> {
         Ok(Admission {
             index,
             generation,
-            replaced_pending: None,
+            replaced_pending,
             identity,
         })
     }
 
     /// Compatibility adapter for callers that only need the slot index.
+    #[cfg(test)]
     pub fn admit(&mut self, uid: u32, conn: Conn) -> Admit<Conn> {
         match self.admit_pending(uid, conn) {
             Ok(a) => {
@@ -164,6 +189,7 @@ impl<Conn> SlotTable<Conn> {
 
     /// Atomically promote an exact pending callback. The returned owner is the
     /// previous established owner, if any, for cancellation outside the lock.
+    #[cfg(test)]
     pub fn promote(
         &mut self,
         index: usize,
@@ -325,6 +351,20 @@ impl<Conn> SlotTable<Conn> {
             .as_ref()
             .map(|o| &o.conn)
     }
+    /// The admission-time identity of the established owner (copied out for
+    /// per-RPC re-validation in the daemon).
+    pub fn established_identity_of(
+        &self,
+        index: usize,
+    ) -> Option<&crate::daemon::auth::PeerAdmissionIdentity> {
+        self.entries
+            .get(index)?
+            .as_ref()?
+            .established
+            .as_ref()?
+            .identity
+            .as_ref()
+    }
     pub fn pending_conn_of(&self, index: usize) -> Option<&Conn> {
         self.entries
             .get(index)?
@@ -374,41 +414,13 @@ impl<Conn> SlotTable<Conn> {
         self.established_conn_of(index)
             .or_else(|| self.pending_conn_of(index))
     }
-    pub fn pending(&self, index: usize) -> bool {
-        self.entries
-            .get(index)
-            .and_then(Option::as_ref)
-            .is_some_and(|e| e.pending.is_some())
-    }
     pub fn established(&self, index: usize) -> bool {
         self.entries
             .get(index)
             .and_then(Option::as_ref)
             .is_some_and(|e| e.established.is_some())
     }
-    pub fn handshaken(&self, index: usize) -> Option<bool> {
-        self.entries
-            .get(index)?
-            .as_ref()
-            .map(|e| e.established.is_some())
-    }
-    pub fn mark_handshaken(&mut self, index: usize) -> bool {
-        let Some(entry) = self.entries.get_mut(index).and_then(Option::as_mut) else {
-            return false;
-        };
-        if entry.established.is_some() {
-            return false;
-        }
-        let Some(pending) = entry.pending.take() else {
-            return false;
-        };
-        entry.pending_expires_at = None;
-        entry.established = Some(pending);
-        true
-    }
-    pub fn len(&self) -> usize {
-        self.entries.iter().filter(|e| e.is_some()).count()
-    }
+    #[cfg(test)]
     pub fn pending_len(&self) -> usize {
         self.entries
             .iter()
@@ -416,15 +428,9 @@ impl<Conn> SlotTable<Conn> {
             .filter(|e| e.pending.is_some())
             .count()
     }
-    pub fn established_len(&self) -> usize {
-        self.entries
-            .iter()
-            .filter_map(Option::as_ref)
-            .filter(|e| e.established.is_some())
-            .count()
-    }
 
     /// Legacy removal; new callbacks must use `remove_exact`.
+    #[cfg(test)]
     pub fn remove(&mut self, index: usize) -> Option<Conn> {
         let entry = self.entries.get_mut(index)?.as_mut()?;
         let result = entry
@@ -434,20 +440,6 @@ impl<Conn> SlotTable<Conn> {
             .map(|o| o.conn);
         self.compact_empty();
         result
-    }
-
-    pub fn drain(&mut self) -> Vec<(u32, Conn)> {
-        self.entries
-            .iter_mut()
-            .filter_map(Option::take)
-            .flat_map(|e| {
-                let uid = e.uid;
-                e.pending
-                    .into_iter()
-                    .chain(e.established)
-                    .map(move |o| (uid, o.conn))
-            })
-            .collect()
     }
 }
 
@@ -560,6 +552,76 @@ mod tests {
         t.promote(a.index, 501, a.generation, &1).unwrap();
         assert_eq!(t.admit_pending(502, 2), Err(Admit::Full));
         assert_eq!(t.conn_for_uid(501), Some(&1));
+    }
+
+    #[test]
+    fn pending_only_entries_are_recycled_by_a_new_uid() {
+        // The DoS shape: squatters hold pending (pre-hello) slots. A new uid
+        // must still get in by recycling a pending-only entry, and the
+        // squatter's connection is handed back for cancellation.
+        let mut t = t(2);
+        let a = t.admit_pending(501, 1).unwrap();
+        let b = t.admit_pending(502, 2).unwrap();
+        assert_eq!(b.replaced_pending, None);
+        // Both pendings now occupy the two entries; a third uid recycles the
+        // oldest pending-only entry instead of being rejected.
+        let c = t.admit_pending(503, 3).unwrap();
+        assert_eq!(c.replaced_pending, Some(1), "pending-only entry recycled");
+        assert_eq!(c.index, a.index);
+        // The evicted squatter can no longer promote its stale callback.
+        assert_eq!(
+            t.promote(a.index, 501, a.generation, &1),
+            Err(ExactError::Stale)
+        );
+        // The surviving pending can still promote exactly.
+        assert_eq!(t.promote(b.index, 502, b.generation, &2), Ok(None));
+        assert!(t.is_connected(502));
+    }
+
+    #[test]
+    fn recycled_table_still_rejects_once_every_entry_is_established() {
+        let mut t = t(1);
+        let a = t.admit_pending(501, 1).unwrap();
+        t.promote(a.index, 501, a.generation, &1).unwrap();
+        // Entry is established ⇒ not recyclable ⇒ Full (never evict).
+        let c = t.admit_pending(503, 3);
+        assert_eq!(c, Err(Admit::Full));
+        assert_eq!(t.conn_for_uid(501), Some(&1));
+        // Same uid may still replace its own pending alongside established.
+        let b = t.admit_pending(501, 2).unwrap();
+        assert_eq!(b.replaced_pending, None);
+        assert_eq!(t.conn_for_uid(501), Some(&1), "established untouched");
+        assert_eq!(t.promote(b.index, 501, b.generation, &2), Ok(Some(1)));
+    }
+
+    #[test]
+    fn established_identity_is_exposed_for_revalidation() {
+        let identity = crate::daemon::auth::PeerAdmissionIdentity {
+            descriptor: crate::daemon::auth::DescriptorIdentity {
+                inode: 1,
+                device: 2,
+                uid: 0,
+                mode: 0o100755,
+                regular_executable: true,
+            },
+            process: crate::daemon::auth::ProcessSnapshot {
+                pid: 7,
+                uid: 501,
+                start_time: 9,
+                audit_pid: 7,
+                audit_uid: 501,
+            },
+        };
+        let mut t = t(1);
+        assert_eq!(t.established_identity_of(0), None);
+        let a = t
+            .admit_pending_identity_until(501, 1, None, Some(identity))
+            .unwrap();
+        // Pending identity is not yet the established one.
+        assert_eq!(t.established_identity_of(a.index), None);
+        t.promote_with_identity(a.index, 501, a.generation, &1, Some(&identity))
+            .unwrap();
+        assert_eq!(t.established_identity_of(a.index), Some(&identity));
     }
 
     #[test]

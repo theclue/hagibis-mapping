@@ -75,7 +75,7 @@ impl DeviceKey {
 /// `engine::classify_usage`.
 pub type Usage = (u16, u16);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct InterfaceKey {
     pub vid: u32,
     pub pid: u32,
@@ -111,11 +111,15 @@ impl InterfaceKey {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ObservedIdentity {
     pub key: InterfaceKey,
     pub product: String,
     pub serial: Option<String>,
+    /// Windows only: SetupAPI container id + RawInput interface path of the
+    /// observed device. `None` on macOS.
+    pub container_id: Option<String>,
+    pub interface_id: Option<String>,
 }
 
 impl TryFrom<&crate::protocol::DeviceIdentity> for ObservedIdentity {
@@ -133,6 +137,8 @@ impl TryFrom<&crate::protocol::DeviceIdentity> for ObservedIdentity {
             },
             product: identity.product.clone(),
             serial: identity.serial.clone(),
+            container_id: identity.container_id.clone(),
+            interface_id: identity.interface_id.clone(),
         })
     }
 }
@@ -799,6 +805,7 @@ mod tests {
                 location_id: location.map(|s| s.to_string()),
                 product: None,
                 trust,
+                ..Default::default()
             }),
         }
     }
@@ -826,9 +833,11 @@ mod tests {
                 usage_page: CONS.0,
                 usage: CONS.1,
                 location,
+                ..Default::default()
             },
             product: "p".into(),
             serial: None,
+            ..Default::default()
         }
     }
 
@@ -1093,9 +1102,11 @@ mod tests {
                 usage_page: 3,
                 usage: 4,
                 location: 5,
+                ..Default::default()
             },
             product: "p".into(),
             serial: None,
+            ..Default::default()
         };
         assert!(st.observe(identity.clone()));
         assert!(!st.observe(identity));
@@ -1118,9 +1129,11 @@ mod tests {
                     usage_page: 3,
                     usage: 4,
                     location: i as u64,
+                ..Default::default()
                 },
                 product: "p".into(),
                 serial: None,
+                ..Default::default()
             });
             st.count_drop(&format!("{i}"));
             st.should_announce(&format!("{i}"));

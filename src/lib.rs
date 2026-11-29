@@ -1,7 +1,6 @@
-// Per-user agent (hagibis-agent bin): daemon XPC client + engine loop +
-// TOFU + JSON-RPC control socket. macOS-only — the bin still links other
-// platforms via a stub main (mirrors the daemon).
-#[cfg(target_os = "macos")]
+// Per-user agent (hagibis-agent bin): on macOS a daemon XPC client + engine
+// loop + TOFU + JSON-RPC control socket; on Windows a single-process
+// capture runtime + named-pipe control plane with the same NDJSON protocol.
 pub mod agent;
 pub mod backend;
 pub mod config;
@@ -15,8 +14,11 @@ pub mod error;
 // old C FFI bridge for the GUI is gone; only the macOS real_home helper
 // remains, crate-private.
 pub(crate) mod ffi;
+#[cfg(windows)]
+pub mod gui_win;
 pub mod hid;
 pub mod logging;
+pub mod paths;
 pub mod protocol;
 pub mod tui;
 pub mod xpc_schema;

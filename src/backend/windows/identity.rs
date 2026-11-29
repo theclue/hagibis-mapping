@@ -278,6 +278,114 @@ fn hardware_id_matches_known_hub(set: ffi::HDEVINFO, data: &mut ffi::SP_DEVINFO_
     false
 }
 
+/// Discover the present hub's RawInput interfaces matching
+/// `(vid, pid, usage_page, usage)` and return a complete
+/// [`PinnedIdentity`] for each (container id from SetupAPI + exact RawInput
+/// interface path). Empty when no hub is attached or the selector does not
+/// match any present interface.
+pub fn discover_hub_interfaces(
+    vid: u16,
+    pid: u16,
+    usage_page: u16,
+    usage: u16,
+) -> Vec<PinnedIdentity> {
+    unsafe {
+        let hub = query_hub_identity();
+        let Some(container_id) = hub.container_id.clone() else {
+            crate::logging::debug("identity", "discover: hub not present (no container id)");
+            return Vec::new();
+        };
+
+        let cb = std::mem::size_of::<ffi::RAWINPUTDEVICELIST>() as u32;
+        let mut count = 0u32;
+        let r = ffi::GetRawInputDeviceListW(std::ptr::null_mut(), &mut count, cb);
+        if r == u32::MAX || count == 0 {
+            return Vec::new();
+        }
+        let mut list = vec![
+            ffi::RAWINPUTDEVICELIST {
+                hDevice: std::ptr::null_mut(),
+                dwType: 0,
+            };
+            count as usize
+        ];
+        let got = ffi::GetRawInputDeviceListW(list.as_mut_ptr(), &mut count, cb);
+        if got == u32::MAX {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for dev in list.iter().take(count as usize) {
+            if dev.dwType != ffi::RIM_TYPEHID {
+                continue;
+            }
+            let Some(name) = super::seize::raw_input_device_name(dev.hDevice) else {
+                continue;
+            };
+            let Some((dvid, dpid)) = vid_pid_from_hardware_id(&name) else {
+                continue;
+            };
+            if (dvid, dpid) != (vid, pid) {
+                continue;
+            }
+            // Usage page/usage from the preparsed HID caps.
+            let mut size = 0u32;
+            if ffi::GetRawInputDeviceInfoW(
+                dev.hDevice,
+                ffi::RIDI_PREPARSEDDATA,
+                std::ptr::null_mut(),
+                &mut size,
+            ) == u32::MAX
+                || size == 0
+            {
+                continue;
+            }
+            let mut preparsed = vec![0u8; size as usize];
+            let got = ffi::GetRawInputDeviceInfoW(
+                dev.hDevice,
+                ffi::RIDI_PREPARSEDDATA,
+                preparsed.as_mut_ptr() as *mut std::ffi::c_void,
+                &mut size,
+            );
+            if got == u32::MAX || size as usize > preparsed.len() {
+                continue;
+            }
+            let mut caps = ffi::HIDP_CAPS {
+                Usage: 0,
+                UsagePage: 0,
+                InputReportByteLength: 0,
+                OutputReportByteLength: 0,
+                FeatureReportByteLength: 0,
+                NumberLinkCollectionNodes: 0,
+                NumberInputButtonCaps: 0,
+                NumberInputValueCaps: 0,
+                NumberInputDataIndices: 0,
+                NumberOutputButtonCaps: 0,
+                NumberOutputValueCaps: 0,
+                NumberOutputDataIndices: 0,
+                NumberFeatureButtonCaps: 0,
+                NumberFeatureValueCaps: 0,
+                NumberFeatureDataIndices: 0,
+            };
+            if ffi::HidP_GetCaps(preparsed.as_ptr() as *const std::ffi::c_void, &mut caps) != 0 {
+                continue;
+            }
+            if caps.UsagePage != usage_page || caps.Usage != usage {
+                continue;
+            }
+            out.push(PinnedIdentity {
+                vid,
+                pid,
+                usage_page: caps.UsagePage,
+                usage: caps.Usage,
+                container_id: container_id.clone(),
+                interface_id: name,
+            });
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -360,7 +468,7 @@ mod tests {
             container_id: "container-a".into(),
             interface_id: "HID\\A&MI_00".into(),
         };
-        let observed = |container_id, interface_id| ObservedIdentity {
+        let observed = |container_id: &str, interface_id: &str| ObservedIdentity {
             vid: pinned.vid,
             pid: pinned.pid,
             usage_page: pinned.usage_page,

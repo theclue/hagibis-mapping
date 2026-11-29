@@ -36,7 +36,8 @@ use crate::protocol::Event;
 
 use super::Shared;
 use super::tofu::{self, Decision, DeviceKey, RejectReason};
-use super::xpc::{self, AgentFrame, Client, DaemonEvent, DaemonStatus};
+use super::link::{LinkMirror, LinkStatus};
+use super::xpc::{self, AgentFrame, Client, DaemonEvent};
 use super::{DiscoveryResult, OutCmd};
 
 /// Reconnect base delay (daemon absent/restarting). `GRACE_SECS = 120` on
@@ -202,39 +203,6 @@ impl RawReportSequences {
     }
 }
 
-/// Mirror of the daemon side, published to the RPC layer.
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct DaemonMirror {
-    /// A live [`Client`] exists right now.
-    pub connected: bool,
-    /// Every (re)connect attempt failed since the last success — drives
-    /// the `error` engine state.
-    pub link_failed: bool,
-    /// `hello_reply` negotiation values.
-    pub proto: String,
-    pub daemon_version: String,
-    pub console_uid: u64,
-    /// Last complete `status_reply`.
-    pub status: DaemonStatus,
-    /// Human-readable reason of the latest accepted-FAILED `seize_set`
-    /// (daemon allowlist policy), `None` once a set is accepted again.
-    pub last_seize_error: Option<String>,
-}
-
-impl Default for DaemonMirror {
-    fn default() -> Self {
-        Self {
-            connected: false,
-            link_failed: false,
-            proto: String::new(),
-            daemon_version: String::new(),
-            console_uid: 0,
-            status: DaemonStatus::default(),
-            last_seize_error: None,
-        }
-    }
-}
-
 pub fn start(shared: Arc<Shared>, cmd_rx: Receiver<OutCmd>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("agent-engine".into())
@@ -288,30 +256,56 @@ pub fn build_seize_json(config: &Config) -> Option<String> {
     Some(json!({ "matches": matches }).to_string())
 }
 
-fn send_desired(shared: &Shared, client: &Client, request_id: Option<u64>) {
+/// The daemon request expressing the desired engine state: `("seize_set",
+/// Some(config_json))` when the config yields explicit pinned tuples, else
+/// `("release", None)` — engine off *or* nothing pinnable.
+fn desired_request(shared: &Shared) -> (&'static str, Option<String>) {
     if !shared.engine_on.load(std::sync::atomic::Ordering::Relaxed) {
-        client.send_simple("release", &[]);
-        return;
+        return ("release", None);
     }
     let config = shared.lock_config().clone();
     match build_seize_json(&config) {
-        Some(cfg_json) => {
-            if let Some(id) = request_id {
-                client.send_request("seize_set", id, &[("config", &cfg_json)]);
-            } else if let Some(dict) =
-                xpc::build_request("seize_set", &[("config", &cfg_json)], &[])
-            {
-                client.send(dict);
-            }
-        }
-        None => {
-            if let Some(id) = request_id {
-                client.send_request("release", id, &[])
-            } else {
-                client.send_simple("release", &[])
-            }
-        }
+        Some(cfg_json) => ("seize_set", Some(cfg_json)),
+        None => ("release", None),
     }
+}
+
+/// Reply kind for a request kind [`send_desired`] actually sent. The pending
+/// entry must be registered with exactly this kind, or `take_pending_checked`
+/// refuses the daemon's reply and the caller spuriously times out.
+fn reply_kind(request_kind: &str) -> &'static str {
+    match request_kind {
+        "seize_set" => "seize_set_reply",
+        _ => "release_reply",
+    }
+}
+
+/// Wire dictionary for a desired-state request. A tracked request
+/// (`request_id == Some`) ALWAYS carries its id: the daemon drops id-less
+/// request frames ("id must be a nonzero uint64"), which would strand the
+/// pending entry until it times out.
+fn desired_request_dict(
+    kind: &str,
+    request_id: Option<u64>,
+    cfg_json: Option<&str>,
+) -> Option<crate::daemon::xpc_ffi::xpc_object_t> {
+    match (request_id, cfg_json) {
+        (Some(id), Some(cfg)) => xpc::build_request(kind, &[("config", cfg)], &[("id", id)]),
+        (Some(id), None) => xpc::build_request(kind, &[], &[("id", id)]),
+        (None, Some(cfg)) => xpc::build_request(kind, &[("config", cfg)], &[]),
+        (None, None) => xpc::build_request(kind, &[], &[]),
+    }
+}
+
+/// Send the desired-state request and return the request kind actually sent
+/// ("seize_set" or "release") so the caller registers the pending entry with
+/// the matching reply kind ([`reply_kind`]).
+fn send_desired(shared: &Shared, client: &Client, request_id: Option<u64>) -> &'static str {
+    let (kind, cfg_json) = desired_request(shared);
+    if let Some(dict) = desired_request_dict(kind, request_id, cfg_json.as_deref()) {
+        client.send(dict);
+    }
+    kind
 }
 
 fn sleep_chunks(flag: &dyn Fn() -> bool, total: Duration) {
@@ -472,21 +466,21 @@ fn pipeline(shared: Arc<Shared>, cmd_rx: Receiver<OutCmd>) {
                     {
                         let id = next_id;
                         next_id += 1;
+                        // Register the pending entry with the reply kind of
+                        // the request send_desired actually sends (engine on
+                        // with no pinned tuple still means "release"). A
+                        // reply can only be queued after the current batch,
+                        // so registering right after the send is race-free.
+                        let sent_kind = send_desired(&shared, c, Some(id));
                         pending.insert(
                             id,
                             Pending {
                                 reply: None,
                                 deadline: Instant::now() + RPC_TIMEOUT,
-                                kind: if shared.engine_on.load(std::sync::atomic::Ordering::Relaxed)
-                                {
-                                    "seize_set_reply"
-                                } else {
-                                    "release_reply"
-                                },
+                                kind: reply_kind(sent_kind),
                                 generation: *generation,
                             },
                         );
-                        send_desired(&shared, c, Some(id));
                         let status_id = next_id;
                         next_id += 1;
                         pending.insert(
@@ -541,16 +535,22 @@ fn pipeline(shared: Arc<Shared>, cmd_rx: Receiver<OutCmd>) {
                     {
                         let id = next_id;
                         next_id += 1;
+                        // The pending kind must match what send_desired
+                        // actually sends: engine on with no pinned entries
+                        // sends a "release" WITH the id, answered by
+                        // release_reply — a hard-coded seize_set_reply would
+                        // never match and EngineStart would spuriously error
+                        // with "daemon did not confirm engine start".
+                        let sent_kind = send_desired(&shared, c, Some(id));
                         pending.insert(
                             id,
                             Pending {
                                 reply: Some(PendingReply::Unit(reply)),
                                 deadline: Instant::now() + RPC_TIMEOUT,
-                                kind: "seize_set_reply",
+                                kind: reply_kind(sent_kind),
                                 generation: c.generation(),
                             },
                         );
-                        send_desired(&shared, c, Some(id));
                     } else {
                         send_error(PendingReply::Unit(reply), "handshake incomplete");
                     }
@@ -915,6 +915,8 @@ fn handle_frame(
         },
         product: f.product.clone(),
         serial: f.serial.clone(),
+        container_id: None,
+        interface_id: None,
     };
     let id = observed.key.id_string();
 
@@ -1131,6 +1133,143 @@ mod tests {
         assert_eq!(build_seize_json(&cfg), None);
     }
 
+    fn shared_with_config(tag: &str, cfg: Config) -> Arc<Shared> {
+        let (raw, _rx) = Shared::new(
+            std::env::temp_dir().join(format!("override-hub-engine-{tag}.toml")),
+            std::env::temp_dir().join(format!("override-hub-engine-{tag}.sock")),
+            cfg,
+        );
+        Arc::new(raw)
+    }
+
+    #[test]
+    fn desired_request_derives_the_kind_send_desired_will_send() {
+        // Engine on (the default) but the default config pins nothing
+        // (trust = "pending"): send_desired sends "release".
+        let shared = shared_with_config("desired-default", defaults_config());
+        shared
+            .engine_on
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(build_seize_json(&shared.lock_config().clone()), None);
+        let (kind, cfg_json) = desired_request(&shared);
+        assert_eq!(kind, "release");
+        assert!(cfg_json.is_none());
+        assert_eq!(reply_kind(kind), "release_reply");
+
+        // Engine off → release as well.
+        shared
+            .engine_on
+            .store(false, std::sync::atomic::Ordering::Relaxed);
+        let (kind, cfg_json) = desired_request(&shared);
+        assert_eq!(kind, "release");
+        assert!(cfg_json.is_none());
+        assert_eq!(reply_kind(kind), "release_reply");
+
+        // Engine on with complete pinned entries → seize_set with config.
+        let mut cfg = defaults_config();
+        for entry in &mut cfg.device.seize {
+            let identity = entry.identity.as_mut().unwrap();
+            identity.trust = crate::config::types::Trust::Pinned;
+            identity.location_id = Some("0x00000001".into());
+            identity.product.get_or_insert_with(|| "product".into());
+        }
+        *shared.lock_config() = cfg;
+        shared
+            .engine_on
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let (kind, cfg_json) = desired_request(&shared);
+        assert_eq!(kind, "seize_set");
+        assert!(cfg_json.is_some());
+        assert_eq!(reply_kind(kind), "seize_set_reply");
+    }
+
+    #[test]
+    fn tracked_desired_request_always_carries_the_id_on_the_wire() {
+        use crate::daemon::xpc_ffi;
+        use std::ffi::CStr;
+
+        // Engine off / nothing pinned → "release" WITH the request id: the
+        // daemon drops id-less requests ("id must be a nonzero uint64"), so
+        // an id-less release would strand the pending entry until timeout.
+        let dict = desired_request_dict("release", Some(42), None).expect("dict");
+        unsafe {
+            let ty = xpc_ffi::xpc_dictionary_get_string(dict, c"type".as_ptr());
+            assert_eq!(CStr::from_ptr(ty).to_str().unwrap(), "release");
+            assert_eq!(xpc_ffi::xpc_dictionary_get_uint64(dict, c"id".as_ptr()), 42);
+            xpc_ffi::xpc_release(dict);
+        }
+
+        // seize_set WITH id and the config payload.
+        let cfg = "{\"matches\":[]}";
+        let dict = desired_request_dict("seize_set", Some(7), Some(cfg)).expect("dict");
+        unsafe {
+            assert_eq!(xpc_ffi::xpc_dictionary_get_uint64(dict, c"id".as_ptr()), 7);
+            let got = xpc_ffi::xpc_dictionary_get_string(dict, c"config".as_ptr());
+            assert_eq!(CStr::from_ptr(got).to_str().unwrap(), cfg);
+            xpc_ffi::xpc_release(dict);
+        }
+
+        // Fire-and-forget (untracked) requests stay id-less.
+        let dict = desired_request_dict("release", None, None).expect("dict");
+        unsafe {
+            assert!(xpc_ffi::xpc_dictionary_get_value(dict, c"id".as_ptr()).is_null());
+            xpc_ffi::xpc_release(dict);
+        }
+    }
+
+    #[test]
+    fn release_reply_resolves_pending_registered_with_actual_kind() {
+        // EngineStart with engine_on=true but no pinned entries sends
+        // "release" (id attached): registering the pending entry with
+        // reply_kind("release") = "release_reply" is what lets the daemon's
+        // release_reply resolve the EngineStart reply channel with Ok.
+        let shared = shared_with_config("desired-release", defaults_config());
+        shared
+            .engine_on
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(build_seize_json(&shared.lock_config().clone()), None);
+        let (req_kind, _cfg) = desired_request(&shared);
+        assert_eq!(req_kind, "release");
+
+        let mut pending = std::collections::HashMap::new();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let id = 9u64;
+        pending.insert(
+            id,
+            Pending {
+                reply: Some(PendingReply::Unit(tx)),
+                deadline: Instant::now() + RPC_TIMEOUT,
+                kind: reply_kind(req_kind),
+                generation: 0,
+            },
+        );
+        // The daemon answers release_reply ok=1 for our id → EngineStart OK.
+        let entry = take_pending_checked(id, "release_reply", 0, &mut pending)
+            .expect("release_reply must match the registered kind");
+        send_unit(entry.reply.expect("unit reply channel"), Ok(()));
+        assert_eq!(
+            rx.recv_timeout(std::time::Duration::from_secs(1)),
+            Ok(Ok(()))
+        );
+
+        // Regression guard: the old hard-coded "seize_set_reply" kind does
+        // NOT match a release_reply — the entry would strand until timeout
+        // and EngineStart would spuriously fail with "daemon did not confirm
+        // engine start".
+        let (tx2, _rx2) = std::sync::mpsc::channel();
+        pending.insert(
+            id,
+            Pending {
+                reply: Some(PendingReply::Unit(tx2)),
+                deadline: Instant::now() + RPC_TIMEOUT,
+                kind: "seize_set_reply",
+                generation: 0,
+            },
+        );
+        assert!(take_pending_checked(id, "release_reply", 0, &mut pending).is_none());
+        assert!(pending.contains_key(&id), "entry strands until timeout");
+    }
+
     #[test]
     fn replies_correlate_only_with_the_exact_pending_id() {
         let mut pending = std::collections::HashMap::new();
@@ -1286,9 +1425,11 @@ mod tests {
                 usage_page: 1,
                 usage: 1,
                 location: 5,
+                ..Default::default()
             },
             product: "p".into(),
             serial: None,
+            ..Default::default()
         });
         let list = device_entries(&shared);
         // Only current observations and complete persisted trust entries are listed.

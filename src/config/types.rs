@@ -247,6 +247,14 @@ pub struct DeviceIdentity {
     /// HID product string (exact match when pinned).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub product: Option<String>,
+    /// Windows: SetupAPI `DEVPKEY_Device_ContainerId` GUID of the physical
+    /// device (exact match when pinned). Unused on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    /// Windows: RawInput device interface path (`\\?\HID#…#{guid}`) of the
+    /// exact interface to seize (exact match when pinned). Unused on macOS.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_id: Option<String>,
     /// Trust policy. Defaults to `"pending"` (TOFU, not yet pinned).
     #[serde(default)]
     pub trust: Trust,
@@ -260,15 +268,32 @@ impl DeviceIdentity {
     }
 
     fn pins_complete(&self) -> bool {
-        self.location_id_u64().is_some_and(|id| id != 0)
-            && self
-                .product
-                .as_deref()
-                .is_some_and(|p| !p.trim().is_empty() && p.len() <= 256)
+        let base = self
+            .product
+            .as_deref()
+            .is_some_and(|p| !p.trim().is_empty() && p.len() <= 256)
             && self
                 .serial
                 .as_deref()
-                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 256)
+                .is_none_or(|s| !s.trim().is_empty() && s.len() <= 256);
+        // macOS pins on the USB location id; Windows pins on the container
+        // id + RawInput interface path. A pin set is complete when the
+        // platform-relevant triple is present.
+        #[cfg(not(windows))]
+        {
+            base && self.location_id_u64().is_some_and(|id| id != 0)
+        }
+        #[cfg(windows)]
+        {
+            base && self
+                .container_id
+                .as_deref()
+                .is_some_and(|c| !c.trim().is_empty() && c.len() <= 256)
+                && self
+                    .interface_id
+                    .as_deref()
+                    .is_some_and(|i| !i.trim().is_empty() && i.len() <= 1024)
+        }
     }
 }
 
@@ -818,6 +843,7 @@ mod tests {
                         location_id: Some("0x14100000".into()),
                         product: Some("HAGIBIS Hub".into()),
                         trust: Trust::Pinned,
+                        ..Default::default()
                     }),
                 }],
             },
@@ -852,6 +878,7 @@ mod tests {
                 location_id: Some("0x14100000".into()),
                 product: Some("HAGIBIS Hub".into()),
                 trust: Trust::Pinned,
+                ..Default::default()
             }
         );
     }

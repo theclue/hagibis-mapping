@@ -1,10 +1,10 @@
 use crate::backend::Injector;
-use crate::config::ButtonMappingSet;
+use crate::config::{ButtonMappingSet, TargetEvent};
 use crate::engine::injector_util;
 use crate::error::Error;
 use crate::hid::ConsumerReport;
+use crate::hid::keycode::ConsumerBits;
 use crate::log_debug;
-use crate::log_warn;
 
 /// Tracks consumer report state and dispatches button events.
 pub struct ConsumerHandler {
@@ -27,35 +27,19 @@ impl ConsumerHandler {
 
         log_debug!("consumer", "bits prev=0x{:02X} curr=0x{:02X}", prev, curr);
 
-        // Vol+ (0x01) — absolute, held while turning
-        if Self::edge(prev, curr, 0x01) {
-            if let Some(event) = &mapping.knob_cw {
-                if let Err(e) = injector_util::fire(event, injector) {
-                    log_warn!("consumer", "knob_cw fire error: {}", e);
-                }
-            }
-        }
-        // Vol- (0x02) — absolute
-        if Self::edge(prev, curr, 0x02) {
-            if let Some(event) = &mapping.knob_ccw {
-                if let Err(e) = injector_util::fire(event, injector) {
-                    log_warn!("consumer", "knob_ccw fire error: {}", e);
-                }
-            }
-        }
-        // Mute (0x04) — tap on rising edge
-        if Self::edge(prev, curr, 0x04) {
-            if let Some(event) = &mapping.knob_click {
-                if let Err(e) = injector_util::fire(event, injector) {
-                    log_warn!("consumer", "knob_click fire error: {}", e);
-                }
-            }
-        }
-        // Play/Pause (0x40) — tap on press
-        if Self::edge(prev, curr, 0x40) {
-            if let Some(event) = &mapping.play_pause {
-                if let Err(e) = injector_util::fire(event, injector) {
-                    log_warn!("consumer", "play_pause fire error: {}", e);
+        // Table-driven consumer edge dispatch: (bit mask, mapped event, name).
+        // fire() errors are propagated uniformly, matching the dispatcher's
+        // media-key path.
+        let edges: [(u8, &Option<TargetEvent>, &str); 4] = [
+            (ConsumerBits::VOL_UP, &mapping.knob_cw, "knob_cw"),
+            (ConsumerBits::VOL_DOWN, &mapping.knob_ccw, "knob_ccw"),
+            (ConsumerBits::MUTE, &mapping.knob_click, "knob_click"),
+            (ConsumerBits::PLAY, &mapping.play_pause, "play_pause"),
+        ];
+        for (mask, event, _name) in edges {
+            if Self::edge(prev, curr, mask) {
+                if let Some(event) = event {
+                    injector_util::fire(event, injector)?;
                 }
             }
         }
@@ -113,11 +97,11 @@ mod tests {
         let mapping = mapping(Some(media(0)), None, None, None);
         let mut handler = ConsumerHandler::new();
 
-        handler.handle(&report(0x01), &mapping, &injector).unwrap();
+        handler.handle(&report(ConsumerBits::VOL_UP), &mapping, &injector).unwrap();
         assert_eq!(injector.calls(), vec![Call::Media { key_type: 0 }]);
 
         // Hold: same bit still set → no re-fire.
-        handler.handle(&report(0x01), &mapping, &injector).unwrap();
+        handler.handle(&report(ConsumerBits::VOL_UP), &mapping, &injector).unwrap();
         assert_eq!(injector.calls().len(), 1);
 
         // Release → still nothing.
@@ -125,7 +109,7 @@ mod tests {
         assert_eq!(injector.calls().len(), 1);
 
         // New press → fires again.
-        handler.handle(&report(0x01), &mapping, &injector).unwrap();
+        handler.handle(&report(ConsumerBits::VOL_UP), &mapping, &injector).unwrap();
         assert_eq!(injector.calls().len(), 2);
     }
 
@@ -141,7 +125,16 @@ mod tests {
         let mut handler = ConsumerHandler::new();
 
         handler
-            .handle(&report(0x01 | 0x02 | 0x04 | 0x40), &mapping, &injector)
+            .handle(
+            &report(
+                ConsumerBits::VOL_UP
+                    | ConsumerBits::VOL_DOWN
+                    | ConsumerBits::MUTE
+                    | ConsumerBits::PLAY,
+            ),
+            &mapping,
+            &injector,
+        )
             .unwrap();
 
         let mut calls = injector.calls();
@@ -177,7 +170,31 @@ mod tests {
         let mapping = mapping(None, None, None, None);
         let mut handler = ConsumerHandler::new();
 
-        handler.handle(&report(0x01), &mapping, &injector).unwrap();
+        handler.handle(&report(ConsumerBits::VOL_UP), &mapping, &injector).unwrap();
         assert!(injector.calls().is_empty());
+    }
+
+    #[test]
+    fn fire_error_is_propagated() {
+        // Uniform with the dispatcher media path: errors propagate, they are
+        // not swallowed with a log line.
+        let injector = MockInjector::new();
+        injector.set_fail(true);
+        let mapping = mapping(Some(media(0)), None, None, None);
+        let mut handler = ConsumerHandler::new();
+
+        let result = handler.handle(&report(ConsumerBits::VOL_UP), &mapping, &injector);
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn edge_masks_match_consumer_bits() {
+        // The table drives off the named masks — pin them against raw bits.
+        assert!(ConsumerHandler::edge(0x00, ConsumerBits::VOL_UP, ConsumerBits::VOL_UP));
+        assert!(ConsumerHandler::edge(0x00, ConsumerBits::VOL_DOWN, ConsumerBits::VOL_DOWN));
+        assert!(ConsumerHandler::edge(0x00, ConsumerBits::MUTE, ConsumerBits::MUTE));
+        assert!(ConsumerHandler::edge(0x00, ConsumerBits::PLAY, ConsumerBits::PLAY));
+        // Held bit → no rising edge.
+        assert!(!ConsumerHandler::edge(ConsumerBits::VOL_UP, ConsumerBits::VOL_UP, ConsumerBits::VOL_UP));
     }
 }

@@ -16,7 +16,7 @@ pub fn default_config_toml() -> String {
 #
 #   type = "Keyboard"
 #       binding = "A"           single keystroke (letters A-Z, digits 0-9,
-#       binding = "Ctrl+Q"       F1-F15, Space, Enter, Escape, Backspace,
+#       binding = "Ctrl+Q"       F1-F19, Space, Enter, Escape, Backspace,
 #       binding = "Shift+Cmd+4"  Tab, Delete, Home, End, PageUp, PageDown,
 #                                ArrowLeft/Right/Up/Down)
 #       Modifiers: Ctrl, Shift, Alt/Option, Cmd/Super/Win/Meta

@@ -56,7 +56,7 @@ unsafe extern "C" {
 
     pub fn xpc_dictionary_create(
         keys: *const xpc_object_t,
-        values: *const u64,
+        values: *const xpc_object_t,
         count: u32,
     ) -> xpc_object_t;
     pub fn xpc_dictionary_set_string(
@@ -89,6 +89,10 @@ unsafe extern "C" {
         value: xpc_object_t,
     );
     pub fn xpc_dictionary_get_count(dict: xpc_object_t) -> usize;
+    pub fn xpc_string_create(string: *const std::ffi::c_char) -> xpc_object_t;
+    /// Length in bytes, NOT counting the terminating NUL. Used to bound
+    /// inbound strings before copying them into a Rust allocation.
+    pub fn xpc_string_get_length(string: xpc_object_t) -> usize;
 
     pub fn xpc_get_type(object: xpc_object_t) -> xpc_type_t;
     pub fn xpc_type_get_name(the_type: xpc_type_t) -> *const std::ffi::c_char;

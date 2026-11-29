@@ -22,10 +22,14 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn main() {
+    // No root-equivalent daemon exists on Windows: RawInput
+    // RIDEV_INPUTSINK|RIDEV_EXCLUDE + WH_KEYBOARD_LL run unprivileged, so
+    // hagibis-agent.exe is the whole runtime (single process, per-user).
     eprintln!(
-        "hagibis-daemon: Windows runtime is disabled/experimental; no mapping runtime is shipped"
+        "hagibis-daemon: not used on Windows — the per-user hagibis-agent.exe owns capture \
+         (RawInput exclusion needs no elevation). Run hagibis-agent.exe instead."
     );
-    std::process::exit(1);
+    std::process::exit(2);
 }
 
 #[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]

@@ -35,13 +35,22 @@
 //! it exists as the pre-daemon/dev fallback. `LogTail` is served from an
 //! in-memory ring of the agent's own annotated lines (see [`logs`]).
 
+#[cfg(target_os = "macos")]
 pub mod engine;
+pub mod devices;
 pub mod fs_security;
+pub mod link;
 pub mod logs;
 pub mod rpc;
+#[cfg(target_os = "macos")]
 pub mod tcc;
 pub mod tofu;
+#[cfg(target_os = "macos")]
 pub mod xpc;
+#[cfg(windows)]
+pub mod win_engine;
+#[cfg(windows)]
+pub mod win_pipe;
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -49,17 +58,19 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::config::Config;
+#[cfg(target_os = "macos")]
 use crate::config::manager;
 use crate::logging::LogLevel;
 use crate::protocol::Event;
 
-use engine::DaemonMirror;
+pub use link::{LinkMirror, LinkStatus};
 use logs::{LogRing, PushBus};
 use tofu::TofuState;
 
-/// JSON-RPC protocol version the agent speaks (major must match the client's
+/// JSON-RPC protocol version the agent speaks — single source of truth is
+/// [`crate::protocol::NDJSON_PROTOCOL`] (major must match the client's
 /// `docs/protocol.md`).
-pub const PROTOCOL_VERSION: &str = "1.0";
+pub const PROTOCOL_VERSION: &str = crate::protocol::NDJSON_PROTOCOL;
 
 /// Validated result of one daemon discovery operation with a local deadline.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,7 +116,7 @@ pub struct Shared {
     /// `EngineStop` pauses dispatch (frames keep arriving from the daemon;
     /// TOFU accounting continues). Startup default: on.
     pub engine_on: AtomicBool,
-    pub daemon: Arc<Mutex<DaemonMirror>>,
+    pub daemon: Arc<Mutex<LinkMirror>>,
     pub tofu: Arc<Mutex<TofuState>>,
     pub bus: Arc<PushBus>,
     pub ring: Arc<LogRing>,
@@ -130,7 +141,7 @@ impl Shared {
             config: Arc::new(Mutex::new(config)),
             config_writer: Mutex::new(()),
             engine_on: AtomicBool::new(true),
-            daemon: Arc::new(Mutex::new(DaemonMirror::default())),
+            daemon: Arc::new(Mutex::new(LinkMirror::default())),
             tofu: Arc::new(Mutex::new(TofuState::default())),
             bus: Arc::new(PushBus::default()),
             ring: Arc::new(LogRing::default()),
@@ -145,7 +156,7 @@ impl Shared {
         self.config.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn lock_daemon(&self) -> std::sync::MutexGuard<'_, DaemonMirror> {
+    pub fn lock_daemon(&self) -> std::sync::MutexGuard<'_, LinkMirror> {
         self.daemon.lock().unwrap_or_else(|e| e.into_inner())
     }
 
@@ -197,16 +208,17 @@ impl Shared {
     }
 }
 
-/// `~/Library/Application Support/override-hub` — same resolution the CLI
-/// and the GUI FFI use (`real_home` copes with a root-launched context).
+/// Per-user agent directory (macOS `~/Library/Application Support/
+/// override-hub`, Windows `%APPDATA%\override-hub`) — same resolution the
+/// CLI and GUI use. See [`crate::paths`].
 pub fn agent_dir() -> PathBuf {
-    crate::ffi::real_home().join("Library/Application Support/override-hub")
+    crate::paths::agent_dir()
 }
 
-/// `~/Library/Logs/override-hub` — the CLI's log dir, kept for continuity
-/// (the agent becomes the writer; see module docs).
+/// Log directory (macOS `~/Library/Logs/override-hub`, Windows
+/// `%LOCALAPPDATA%\override-hub\logs`) — the agent is the writer.
 pub fn log_dir() -> PathBuf {
-    crate::ffi::real_home().join("Library/Logs/override-hub")
+    crate::paths::log_dir()
 }
 
 fn parse_loglevel(s: &str) -> LogLevel {
@@ -214,6 +226,7 @@ fn parse_loglevel(s: &str) -> LogLevel {
         "debug" => LogLevel::Debug,
         "info" => LogLevel::Info,
         "warn" => LogLevel::Warn,
+        "error" => LogLevel::Error,
         _ => LogLevel::Info,
     }
 }
@@ -227,8 +240,23 @@ unsafe extern "C" {
     fn NSApplicationLoad() -> std::ffi::c_int;
 }
 
-/// Agent entry point (mirrors [`crate::daemon::run`] for the root side).
+/// Agent entry point. macOS: XPC client of the root daemon (see
+/// [`crate::daemon::run`]); Windows: single-process capture runtime
+/// (see [`win_engine`]) — RawInput exclusion does not require elevation.
+#[cfg(target_os = "macos")]
 pub fn run() -> Result<(), String> {
+    run_macos()
+}
+
+/// Windows entry point: single-process agent (capture + dispatch +
+/// injection + named-pipe control plane).
+#[cfg(windows)]
+pub fn run() -> Result<(), String> {
+    win_engine::run()
+}
+
+#[cfg(target_os = "macos")]
+fn run_macos() -> Result<(), String> {
     let dir = agent_dir();
     fs_security::ensure_agent_dir(&dir).map_err(|e| format!("secure {}: {e}", dir.display()))?;
     let instance_lock = fs_security::acquire_instance_lock(&dir)
@@ -308,4 +336,23 @@ pub fn run() -> Result<(), String> {
     drop(instance_lock);
     let _ = fs_security::remove_owned_socket(&socket_path, socket_identity.0, socket_identity.1);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_loglevel_maps_known_levels() {
+        assert_eq!(parse_loglevel("debug"), LogLevel::Debug);
+        assert_eq!(parse_loglevel("info"), LogLevel::Info);
+        assert_eq!(parse_loglevel("warn"), LogLevel::Warn);
+        assert_eq!(parse_loglevel("error"), LogLevel::Error);
+    }
+
+    #[test]
+    fn parse_loglevel_unknown_falls_back_to_info() {
+        assert_eq!(parse_loglevel("trace"), LogLevel::Info);
+        assert_eq!(parse_loglevel(""), LogLevel::Info);
+    }
 }

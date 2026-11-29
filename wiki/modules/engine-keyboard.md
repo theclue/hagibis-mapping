@@ -5,7 +5,7 @@ category: "modules"
 source_files:
   - "src/engine/keyboard.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Keyboard Report Handler
@@ -88,7 +88,7 @@ graph LR
     Config --> Keyboard
 ```
 
-- **Internal**: Relies on `hid::KeyCode`, `hid::KeyboardReport`, `engine::key_mapper::ConfigKeyMapper`, `config::ButtonMappingSet` (defined in [`config.toml`](../config/config-toml.md)), `backend::Injector`, and `engine::injector_util`.
+- **Internal**: Relies on [HID](./hid.md) `KeyCode` and `KeyboardReport`, [engine](./engine.md) `ConfigKeyMapper` and `injector_util`, [configuration](./config.md) `ButtonMappingSet` (defined in [`config.toml`](../config/config-toml.md)), and the [backend](./backend.md) `Injector`.
 - **External**: `std::collections::HashSet` for state tracking.
 
 ## Usage Example

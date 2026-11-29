@@ -55,33 +55,43 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
 
     let log_path = dir.join("hagibis.log");
 
+    // Take the global lock FIRST: the size check + rename + open below then
+    // run serialized against concurrent writers, closing the TOCTOU between
+    // checking the log size and rotating it.
+    let mut guard = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+
     // ── Rotate if log file exceeds MAX_LOG_BYTES ─────────────────────────
     // Prevents unbounded disk growth from a long-running or compromised
     // process. Simple rename-to-.old strategy (keeps at most two files: the
-    // current file and one .old archive).
-    let rotated = fs::metadata(&log_path)
-        .ok()
-        .filter(|m| m.len() >= MAX_LOG_BYTES)
-        .and_then(|_| {
+    // current file and one .old archive). The size is re-checked here, under
+    // the lock, and a rename failure is propagated rather than silently
+    // swallowed.
+    let rotated = match fs::metadata(&log_path) {
+        Ok(m) if m.len() >= MAX_LOG_BYTES => {
             let old = dir.join("hagibis.log.old");
-            fs::rename(&log_path, &old).ok()
-        })
-        .is_some();
+            fs::rename(&log_path, &old).map_err(Error::Io)?;
+            true
+        }
+        _ => false,
+    };
 
     #[cfg(unix)]
     let file = {
         use std::os::fd::AsRawFd;
-        const O_NOFOLLOW: i32 = 0x0100;
         let f = OpenOptions::new()
             .create(true)
             .append(true)
-            .custom_flags(O_NOFOLLOW)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&log_path)
             .map_err(Error::Io)?;
         let fd = f.as_raw_fd();
         if unsafe { libc::flock(fd, libc::LOCK_EX | libc::LOCK_NB) } == -1 {
             return Err(Error::Io(std::io::Error::last_os_error()));
         }
+        // Log file mode 0600 — consistent with the config file. The log
+        // may contain sensitive keystroke/state info, so it must not be
+        // world-readable. fchmod on the open fd avoids a path-based TOCTOU.
+        let _ = unsafe { libc::fchmod(fd, 0o600) };
         f
     };
     #[cfg(not(unix))]
@@ -91,7 +101,6 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
         .open(&log_path)
         .map_err(Error::Io)?;
 
-    let mut guard = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
     *guard = Some(LogState {
         level,
         file,
@@ -99,32 +108,11 @@ pub fn init(level: LogLevel, dir: PathBuf) -> Result<(), Error> {
     });
     drop(guard); // release before calling info_log which also locks
 
-    #[cfg(unix)]
-    {
-        use std::os::fd::AsRawFd;
-        let fd = LOG_STATE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|s| s.file.as_raw_fd());
-        if let Some(fd) = fd {
-            // Log file mode 0600 — consistent with the config file. The log
-            // may contain sensitive keystroke/state info, so it must not be
-            // world-readable.
-            let _ = unsafe { fchmod(fd, 0o600) };
-        }
-    }
-
     info_log("logging", &format!("log started — level={:?}", level));
     if rotated {
         info_log("logging", "old log rotated → hagibis.log.old");
     }
     Ok(())
-}
-
-#[cfg(unix)]
-unsafe extern "C" {
-    fn fchmod(fd: i32, mode: u16) -> i32;
 }
 
 pub fn debug(cat: &str, msg: &str) {
@@ -143,31 +131,40 @@ pub fn error_log(cat: &str, msg: &str) {
     write_log(LogLevel::Error, cat, msg);
 }
 
+/// True when `level` would be written given the current state — used by the
+/// log macros to skip formatting entirely for disabled levels.
+pub fn level_enabled(level: LogLevel) -> bool {
+    LOG_STATE
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|state| level <= state.level)
+}
+
 fn write_log(level: LogLevel, cat: &str, msg: &str) {
-    if let Ok(mut guard) = LOG_STATE.lock() {
-        if let Some(ref mut state) = *guard {
-            if level > state.level {
-                return;
-            }
-            let elapsed = state.start.elapsed();
-            let ms = elapsed.as_millis();
-            let level_str = match level {
-                LogLevel::Error => "ERROR",
-                LogLevel::Warn => "WARN ",
-                LogLevel::Info => "INFO ",
-                LogLevel::Debug => "DEBUG",
-            };
-            let line = format!(
-                "{:>8}.{:03} [{}] {}: {}\n",
-                ms / 1000,
-                ms % 1000,
-                level_str,
-                sanitize(cat),
-                sanitize(msg)
-            );
-            let _ = state.file.write_all(line.as_bytes());
-            let _ = state.file.flush();
+    let mut guard = LOG_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ref mut state) = *guard {
+        if level > state.level {
+            return;
         }
+        let elapsed = state.start.elapsed();
+        let ms = elapsed.as_millis();
+        let level_str = match level {
+            LogLevel::Error => "ERROR",
+            LogLevel::Warn => "WARN ",
+            LogLevel::Info => "INFO ",
+            LogLevel::Debug => "DEBUG",
+        };
+        let line = format!(
+            "{:>8}.{:03} [{}] {}: {}\n",
+            ms / 1000,
+            ms % 1000,
+            level_str,
+            sanitize(cat),
+            sanitize(msg)
+        );
+        let _ = state.file.write_all(line.as_bytes());
+        let _ = state.file.flush();
     }
 }
 
@@ -187,31 +184,42 @@ pub fn debug_fmt(cat: &str, args: fmt::Arguments) {
     debug(cat, &msg);
 }
 
+// Every macro checks the level BEFORE formatting, so disabled levels never
+// pay for the `format!` allocation. `write_log` re-checks under the lock.
+
 #[macro_export]
 macro_rules! log_debug {
     ($cat:expr, $($arg:tt)*) => {
-        $crate::logging::debug_fmt($cat, format_args!($($arg)*))
+        if $crate::logging::level_enabled($crate::logging::LogLevel::Debug) {
+            $crate::logging::debug_fmt($cat, format_args!($($arg)*))
+        }
     };
 }
 
 #[macro_export]
 macro_rules! log_info {
     ($cat:expr, $($arg:tt)*) => {
-        $crate::logging::info_log($cat, &format!($($arg)*))
+        if $crate::logging::level_enabled($crate::logging::LogLevel::Info) {
+            $crate::logging::info_log($cat, &format!($($arg)*))
+        }
     };
 }
 
 #[macro_export]
 macro_rules! log_warn {
     ($cat:expr, $($arg:tt)*) => {
-        $crate::logging::warn_log($cat, &format!($($arg)*))
+        if $crate::logging::level_enabled($crate::logging::LogLevel::Warn) {
+            $crate::logging::warn_log($cat, &format!($($arg)*))
+        }
     };
 }
 
 #[macro_export]
 macro_rules! log_error {
     ($cat:expr, $($arg:tt)*) => {
-        $crate::logging::error_log($cat, &format!($($arg)*))
+        if $crate::logging::level_enabled($crate::logging::LogLevel::Error) {
+            $crate::logging::error_log($cat, &format!($($arg)*))
+        }
     };
 }
 
@@ -398,6 +406,83 @@ mod tests {
         assert!(
             dir.join("hagibis.log").exists(),
             "log file should exist after init"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── level_enabled / macro gating ─────────────────────────────────────
+
+    #[test]
+    fn level_enabled_reflects_init_level() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join("override-hub-test-levels");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        init(LogLevel::Warn, dir.clone()).expect("init should succeed");
+        assert!(level_enabled(LogLevel::Error));
+        assert!(level_enabled(LogLevel::Warn));
+        assert!(!level_enabled(LogLevel::Info));
+        assert!(!level_enabled(LogLevel::Debug));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disabled_level_macro_writes_nothing() {
+        let _serial = serial();
+        let dir = std::env::temp_dir().join("override-hub-test-macro-gate");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        init(LogLevel::Info, dir.clone()).expect("init should succeed");
+        // Debug is below the Info threshold: the macro must skip formatting
+        // and write nothing.
+        log_debug!("test", "this should never be written {}", 42);
+        // Error is above the threshold and must be written.
+        log_error!("test", "this should be written");
+
+        let content = std::fs::read_to_string(dir.join("hagibis.log")).unwrap();
+        assert!(
+            !content.contains("never be written"),
+            "disabled-level macro must not write: {}",
+            content
+        );
+        assert!(content.contains("should be written"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // ── Rotation failure is propagated, not swallowed ────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn init_propagates_rotation_rename_failure() {
+        // Skip when running as root — permission bits don't stop root.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        use std::os::unix::fs::PermissionsExt;
+
+        let _serial = serial();
+        let dir = std::env::temp_dir().join("override-hub-test-rotate-fail");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Oversized log file.
+        let log_path = dir.join("hagibis.log");
+        let f = std::fs::File::create(&log_path).unwrap();
+        f.set_len(11 * 1024 * 1024).unwrap();
+        drop(f);
+
+        // Make the directory non-writable so the rename to .old fails.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+
+        let result = init(LogLevel::Info, dir.clone());
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert!(
+            result.is_err(),
+            "init must propagate the rotation rename failure, not swallow it"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

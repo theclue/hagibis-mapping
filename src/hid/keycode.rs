@@ -21,17 +21,23 @@ impl KeyCode {
 pub struct ConsumerBits(pub u8);
 
 impl ConsumerBits {
+    /// Named bit masks for the consumer controls the hub emits.
+    pub const VOL_UP: u8 = 0x01;
+    pub const VOL_DOWN: u8 = 0x02;
+    pub const MUTE: u8 = 0x04;
+    pub const PLAY: u8 = 0x40;
+
     pub fn has_vol_up(&self) -> bool {
-        self.0 & 0x01 != 0
+        self.0 & Self::VOL_UP != 0
     }
     pub fn has_vol_down(&self) -> bool {
-        self.0 & 0x02 != 0
+        self.0 & Self::VOL_DOWN != 0
     }
     pub fn has_mute(&self) -> bool {
-        self.0 & 0x04 != 0
+        self.0 & Self::MUTE != 0
     }
     pub fn has_play_pause(&self) -> bool {
-        self.0 & 0x40 != 0
+        self.0 & Self::PLAY != 0
     }
 }
 
@@ -82,6 +88,20 @@ mod tests {
         assert!(!bits.has_vol_down());
         assert!(!bits.has_mute());
         assert!(!bits.has_play_pause());
+    }
+
+    #[test]
+    fn consumer_bit_masks_have_expected_values() {
+        assert_eq!(ConsumerBits::VOL_UP, 0x01);
+        assert_eq!(ConsumerBits::VOL_DOWN, 0x02);
+        assert_eq!(ConsumerBits::MUTE, 0x04);
+        assert_eq!(ConsumerBits::PLAY, 0x40);
+        // Masks are single bits and disjoint.
+        let all = ConsumerBits::VOL_UP
+            | ConsumerBits::VOL_DOWN
+            | ConsumerBits::MUTE
+            | ConsumerBits::PLAY;
+        assert_eq!(all.count_ones(), 4);
     }
 
     #[test]

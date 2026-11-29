@@ -449,7 +449,15 @@ extension AppDelegate {
     func myLog(_ level: Int32, _ cat: String, _ msg: String) {
         // Local console only — the shared engine log lives in the agent
         // (surfaced here via LogTail/LogLine pushes, see handleAgentEvent).
-        NSLog("[gui][\(cat)] \(msg)")
+        // `level` mirrors the Rust LogLevel ordinals (Error=0 … Debug=3).
+        let tag: String = switch level {
+        case 0: "ERROR"
+        case 1: "WARN"
+        case 2: "INFO"
+        case 3: "DEBUG"
+        default: "L\(level)"
+        }
+        NSLog("[gui][\(tag)][\(cat)] \(msg)")
     }
 
     // ConfigGet is async over the socket; the UI reads the cache, which is
@@ -794,8 +802,11 @@ extension AppDelegate {
                     profiles[idx]["mappings"] = m
                 }
             } else {
+                // We are in this branch only because chosenAppId != nil; still
+                // avoid the force unwrap.
+                guard let chosenAppId else { closeEditor(); return }
                 let newProfile: [String: Any] = [
-                    "app_id": chosenAppId!,
+                    "app_id": chosenAppId,
                     "app_name": chosenAppName,
                     "mappings": [edKey: evt],
                 ]

@@ -293,11 +293,11 @@ fn hid_kbd_usage_to_vk(usage: u8) -> Option<u16> {
         0x50 => Some(0x25), // VK_LEFT
         0x51 => Some(0x28), // VK_DOWN
         0x52 => Some(0x26), // VK_UP
-        // Keypad Number Lock and basic navigation
-        0x53 => Some(0x62), // VK_NUMPAD2 (down)
-        0x54 => Some(0x64), // VK_NUMPAD4 (left)
-        0x55 => Some(0x66), // VK_NUMPAD6 (right)
-        0x56 => Some(0x68), // VK_NUMPAD8 (up)
+        // Keypad NumLock/Clear and keypad operators (HUT 0x07)
+        0x53 => Some(0x90), // VK_NUMLOCK
+        0x54 => Some(0x6F), // VK_DIVIDE   (keypad /)
+        0x55 => Some(0x6A), // VK_MULTIPLY (keypad *)
+        0x56 => Some(0x6D), // VK_SUBTRACT (keypad -)
         _ => None,
     }
 }
@@ -347,6 +347,31 @@ unsafe extern "system" fn low_level_keyboard_hook(
     unsafe { ffi::CallNextHookEx(0, code, w_param, l_param) }
 }
 
+/// Whether a WM_DEVICECHANGE interface name belongs to the hub we pinned.
+///
+/// A bare VID substring is spoofable: the `VID_xxxx` tag comes from the
+/// device's own USB descriptors, and any local process can post the same
+/// message to this message-only window.  When a seize is active we
+/// therefore require the full pinned identity — exact VID+PID *and* the
+/// interface path recorded at seize time (`pinned.interface_id`, obtained
+/// from `GetRawInputDeviceInfoW` and cross-checked against the SetupAPI
+/// container id in `seize_pinned`).  Without an active seize there is no
+/// suppression state to clear, so a known hub VID/PID pair suffices to
+/// update the presence flag.
+fn device_change_matches_pinned(name: &str) -> bool {
+    let Some((vid, pid)) = identity::vid_pid_from_hardware_id(name) else {
+        return false;
+    };
+    match G_SUPPRESSION_IDENTITY.lock().ok().and_then(|g| g.clone()) {
+        Some(pinned) => {
+            vid == pinned.vid
+                && pid == pinned.pid
+                && name.eq_ignore_ascii_case(&pinned.interface_id)
+        }
+        None => identity::is_known_hub(vid, pid),
+    }
+}
+
 unsafe extern "system" fn wndproc(
     hwnd: ffi::HWND,
     msg: u32,
@@ -354,9 +379,10 @@ unsafe extern "system" fn wndproc(
     lparam: isize,
 ) -> isize {
     // ── WM_DEVICECHANGE: detect physical device arrival / removal ──────
-    // We check lParam for DBT_DEVTYP_DEVICEINTERFACE and filter by VID to
-    // avoid false positives from unrelated HID devices being plugged.
-    // Security: only trust VID/PID that match our known hub identifiers.
+    // We check lParam for DBT_DEVTYP_DEVICEINTERFACE and match the interface
+    // name against the pinned hub identity (never a bare VID substring, see
+    // `device_change_matches_pinned`) to avoid false positives from
+    // unrelated or spoofed devices being plugged.
     if msg == ffi::WM_DEVICECHANGE {
         let wparam_u32 = wparam as u32;
         if wparam_u32 == ffi::DBT_DEVICEREMOVECOMPLETE || wparam_u32 == ffi::DBT_DEVICEARRIVAL {
@@ -389,10 +415,11 @@ unsafe extern "system" fn wndproc(
                         name_utf16.push(c);
                     }
                     let name = String::from_utf16_lossy(&name_utf16);
-                    // VID filtering: only react to our known hub VIDs so
-                    // unrelated device add/remove events don't spuriously
-                    // transition the engine to SEEKING.
-                    matched = name.contains("VID_05AC") || name.contains("VID_0C76");
+                    // Identity gate: only react when the interface name is
+                    // the pinned hub (or, with no seize active, a known hub
+                    // VID/PID pair) so unrelated or spoofed device add/remove
+                    // events don't spuriously transition the engine.
+                    matched = device_change_matches_pinned(&name);
                 }
             }
             if wparam_u32 == ffi::DBT_DEVICEREMOVECOMPLETE && matched {
@@ -641,7 +668,7 @@ unsafe extern "system" fn wndproc(
     0
 }
 
-fn raw_input_device_name(device: ffi::HANDLE) -> Option<String> {
+pub(crate) fn raw_input_device_name(device: ffi::HANDLE) -> Option<String> {
     unsafe {
         let mut chars = 0u32;
         if ffi::GetRawInputDeviceInfoW(
@@ -986,8 +1013,58 @@ impl HIDBackend for WinHIDManager {
 mod backend_tests {
     use super::*;
 
+    /// Serializes tests that touch the global G_SUPPRESSION_IDENTITY.
+    static PIN_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn device_change_requires_pinned_identity_not_vid_substring() {
+        let _guard = PIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let pinned = identity::PinnedIdentity {
+            vid: 0x05AC,
+            pid: 0x029C,
+            usage_page: 1,
+            usage: 6,
+            container_id: "container-x".into(),
+            interface_id: "\\\\?\\HID#VID_05AC&PID_029C&MI_00#7&abc&0&0000#{guid}".into(),
+        };
+        *G_SUPPRESSION_IDENTITY.lock().unwrap() = Some(pinned.clone());
+
+        // Exact pinned interface path matches (case-insensitive).
+        assert!(device_change_matches_pinned(&pinned.interface_id));
+        assert!(device_change_matches_pinned(
+            &pinned.interface_id.to_ascii_lowercase()
+        ));
+        // Same VID/PID but a different device instance does not.
+        assert!(!device_change_matches_pinned(
+            "\\\\?\\HID#VID_05AC&PID_029C&MI_00#7&deadbeef&0&0000#{guid}"
+        ));
+        // VID substring alone (the old check) must not match a foreign PID.
+        assert!(!device_change_matches_pinned(
+            "\\\\?\\HID#VID_05AC&PID_9999&MI_00#7&abc&0&0000#{guid}"
+        ));
+        // Garbage without a parseable VID/PID never matches.
+        assert!(!device_change_matches_pinned(
+            "\\\\?\\HID#ROOT#no-tags-here"
+        ));
+
+        *G_SUPPRESSION_IDENTITY.lock().unwrap() = None;
+
+        // No active seize: a known hub VID/PID pair is enough for the presence
+        // flag; VID alone or an unknown pair is not.
+        assert!(device_change_matches_pinned(
+            "\\\\?\\HID#VID_0C76&PID_1710&MI_01#8&xyz&0&0000#{guid}"
+        ));
+        assert!(!device_change_matches_pinned(
+            "\\\\?\\HID#VID_0C76&MI_01#8&xyz&0&0000#{guid}"
+        ));
+        assert!(!device_change_matches_pinned(
+            "\\\\?\\USB#VID_1234&PID_5678#7&x"
+        ));
+    }
+
     #[test]
     fn generic_seize_fails_closed_and_clears_suppression() {
+        let _guard = PIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let mut manager = WinHIDManager::new();
         *G_SUPPRESSION_IDENTITY.lock().unwrap() = Some(identity::PinnedIdentity {
             vid: 1,
@@ -1003,5 +1080,22 @@ mod backend_tests {
         assert!(error.to_string().contains("Windows runtime is disabled"));
         assert!(G_SUPPRESSION_IDENTITY.lock().unwrap().is_none());
         assert!(G_REPORTS.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn hid_keypad_operator_usages_map_to_numlock_and_operators() {
+        // HUT 0x07: 0x53 = NumLock/Clear, 0x54 = keypad /, 0x55 = keypad *,
+        // 0x56 = keypad -.
+        assert_eq!(hid_kbd_usage_to_vk(0x53), Some(0x90)); // VK_NUMLOCK
+        assert_eq!(hid_kbd_usage_to_vk(0x54), Some(0x6F)); // VK_DIVIDE
+        assert_eq!(hid_kbd_usage_to_vk(0x55), Some(0x6A)); // VK_MULTIPLY
+        assert_eq!(hid_kbd_usage_to_vk(0x56), Some(0x6D)); // VK_SUBTRACT
+    }
+
+    #[test]
+    fn hid_letter_and_arrow_usages_still_map() {
+        assert_eq!(hid_kbd_usage_to_vk(0x04), Some(0x41)); // A
+        assert_eq!(hid_kbd_usage_to_vk(0x52), Some(0x26)); // VK_UP
+        assert_eq!(hid_kbd_usage_to_vk(0x00), None);
     }
 }

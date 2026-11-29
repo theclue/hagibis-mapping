@@ -59,6 +59,8 @@
 
 #![allow(non_snake_case)]
 
+#[cfg(target_os = "macos")]
+mod macos_probe {
 use std::ffi::CString;
 use std::fs::OpenOptions;
 use std::io::Write;
@@ -877,7 +879,7 @@ fn window_secs_from_env() -> u64 {
     raw
 }
 
-fn main() {
+pub fn main() {
     let started = Instant::now();
 
     // ── SPIKE-DAEMON mode (headless, launched by LaunchDaemon) ─────────────
@@ -971,4 +973,14 @@ fn main() {
         println!("→ Confronta con la fase NON-ROOT: `./target/debug/examples/seize_probe` run #1.");
     }
     println!("── durata {:.1} s", started.elapsed().as_secs_f64());
+}
+}
+
+#[cfg(target_os = "macos")]
+fn main() { macos_probe::main() }
+
+#[cfg(not(target_os = "macos"))]
+fn main() {
+    eprintln!("seize_probe: macOS-only IOKit diagnostic; nothing to do on this platform");
+    std::process::exit(2);
 }

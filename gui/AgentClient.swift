@@ -181,6 +181,10 @@ enum AgentMethod {
     case logTail(follow: Bool)
     case tccStatus
     case tccTriggerPrompt(which: String)
+    case deviceDiscover(vid: UInt16, pid: UInt16, usagePage: UInt16, usage: UInt16, index: UInt32)
+    case trustList
+    case trustPin(deviceId: String, leaseToken: String)
+    case trustBlock(deviceId: String, leaseToken: String)
 
     var requestJSON: JSONValue {
         switch self {
@@ -198,6 +202,27 @@ enum AgentMethod {
         case .tccStatus:    return .string("TccStatus")
         case .tccTriggerPrompt(let w):
             return .object(["TccTriggerPrompt": .object(["which": .string(w)])])
+        case .deviceDiscover(let vid, let pid, let up, let u, let index):
+            return .object(["DeviceDiscover": .object([
+                "selector": .object([
+                    "vid": .unsigned(UInt64(vid)),
+                    "pid": .unsigned(UInt64(pid)),
+                    "usage_page": .unsigned(UInt64(up)),
+                    "usage": .unsigned(UInt64(u)),
+                ]),
+                "index": .unsigned(UInt64(index)),
+            ])])
+        case .trustList:    return .string("TrustList")
+        case .trustPin(let deviceId, let leaseToken):
+            return .object(["TrustPin": .object([
+                "device_id": .string(deviceId),
+                "lease_token": .string(leaseToken),
+            ])])
+        case .trustBlock(let deviceId, let leaseToken):
+            return .object(["TrustBlock": .object([
+                "device_id": .string(deviceId),
+                "lease_token": .string(leaseToken),
+            ])])
         }
     }
 }
@@ -280,7 +305,10 @@ final class AgentClient {
     private var reconnectScheduled = false
 
     static var defaultSocketPath: String {
-        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first ?? URL(fileURLWithPath: NSHomeDirectory())
+                .appendingPathComponent("Library/Application Support")
         return dir.appendingPathComponent("override-hub/agent.sock").path
     }
 
@@ -450,8 +478,7 @@ final class AgentClient {
                     self.drainLines()
                 }
                 if error != nil || isComplete {
-                    if error != nil { self.handleFailure() }
-                    else { self.handleFailure() } // EOF: agent gone → reconnect
+                    self.handleFailure() // error or EOF: agent gone → reconnect
                     return
                 }
                 self.receiveNext(on: c)

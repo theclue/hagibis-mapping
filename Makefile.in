@@ -87,10 +87,16 @@ ifeq ($(TARGET_OS),macos)
 	cp $$DAEMON_PLIST $$APP_BUNDLE/Contents/Library/LaunchDaemons/com.gabrielebaldassarre.override-hub.daemon.plist; \
 	cp $$DAEMON_DEV_PLIST $$APP_BUNDLE/Contents/Library/LaunchDaemons/com.gabrielebaldassarre.override-hub.daemon.dev.plist; \
 	xattr -cr $$APP_BUNDLE 2>/dev/null || true; \
+	# Entitlements split (design: only the ROOT daemon touches IOKit/USB, and
+	# a root LaunchDaemon needs NO entitlement for seize — device.usb was
+	# wrong on the per-user binaries and has been removed):
+	#   hagibis-agent  → build/entitlements-agent.plist (minimal: no device access)
+	#   hagibis-daemon → no --entitlements at all (root is exempt)
+	#   app bundle     → gui/entitlements.plist (GUI is a pure socket client)
 	codesign --force --sign - --options runtime \
-	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE/Contents/Helpers/hagibis-agent; \
+	    --entitlements $(PROJECT_ROOT)/build/entitlements-agent.plist $$APP_BUNDLE/Contents/Helpers/hagibis-agent; \
 	codesign --force --sign - --options runtime \
-	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE/Contents/Helpers/hagibis-daemon; \
+	    $$APP_BUNDLE/Contents/Helpers/hagibis-daemon; \
 	codesign --force --deep --sign - --options runtime \
 	    --entitlements $(GUI_DIR)/entitlements.plist $$APP_BUNDLE; \
 	if ! codesign --display --verbose=4 $$APP_BUNDLE 2>&1 | grep -q 'flags=.*runtime'; then \
@@ -170,7 +176,7 @@ endif
 # ── Clean ─────────────────────────────────────────────────────────────────
 .PHONY: clean
 clean:
-	cargo clean
+	$(CARGO) clean
 	rm -rf $(GUI_DIR)/$(APP_NAME) $(GUI_DIR)/$(APP_NAME).app
 	rm -rf $(GUI_DIR)/AppIcon.icns $(GUI_DIR)/AppIcon.iconset
 	rm -rf $(GUI_DIR)/*.dmg $(GUI_DIR)/dmg-staging
@@ -189,8 +195,49 @@ check test:
 # Requires cargo-llvm-cov (https://github.com/taiki-e/cargo-llvm-cov).
 .PHONY: coverage
 coverage:
-	cargo llvm-cov --lib --lcov --output-path lcov.info --ignore-filename-regex 'src/backend/(macos|windows)/'
-	cargo llvm-cov --lib report --ignore-filename-regex 'src/backend/(macos|windows)/'
+	$(CARGO) llvm-cov --lib --lcov --output-path lcov.info --ignore-filename-regex 'src/backend/windows/'
+	$(CARGO) llvm-cov --lib report --ignore-filename-regex 'src/backend/windows/'
+
+# ── Windows ───────────────────────────────────────────────────────────────
+# The Windows runtime is a single per-user process (hagibis-agent.exe) plus
+# pure control-plane clients (hagibis_hub_mapper.exe CLI, hagibis-gui.exe
+# tray). No elevated daemon: RawInput RIDEV_INPUTSINK|RIDEV_EXCLUDE and the
+# WH_KEYBOARD_LL hook run unprivileged.
+WIN_TARGET   ?= x86_64-pc-windows-msvc
+WIN_DIST_DIR := $(PROJECT_ROOT)/dist/windows
+
+# Cross type-check from any host (no Windows SDK/linker needed — cargo check
+# does not link). This is the CI gate for the Windows code paths.
+.PHONY: windows-check
+windows-check:
+	$(CARGO) check --target $(WIN_TARGET) --bins
+	$(CARGO) check --target $(WIN_TARGET) --all-targets
+
+# Full Windows build. Must run on a Windows host (needs the MSVC linker +
+# Windows SDK import libs); on other hosts this degrades to windows-check.
+.PHONY: windows
+ifeq ($(TARGET_OS),windows)
+windows:
+	$(CARGO) build --release --target $(WIN_TARGET) --bins
+else
+windows: windows-check
+	@echo "Full Windows link needs a Windows host (MSVC SDK); cross type-check done. Run 'scripts\\build.ps1' on Windows."
+endif
+
+# Windows distribution zip: release exes + install/uninstall scripts.
+# Only meaningful on a Windows host (after 'make windows').
+.PHONY: dist-windows
+dist-windows:
+ifeq ($(TARGET_OS),windows)
+	@mkdir -p $(WIN_DIST_DIR)
+	cp target/$(WIN_TARGET)/release/hagibis-agent.exe target/$(WIN_TARGET)/release/hagibis_hub_mapper.exe target/$(WIN_TARGET)/release/hagibis-gui.exe $(WIN_DIST_DIR)/
+	cp scripts/install.ps1 scripts/uninstall.ps1 $(WIN_DIST_DIR)/
+	powershell -NoProfile -Command "Compress-Archive -Path '$(WIN_DIST_DIR)\\*' -DestinationPath '$(PROJECT_ROOT)/dist/HagibisMapping-$(APP_VERSION)-windows.zip' -Force"
+	@echo "Windows dist: $(PROJECT_ROOT)/dist/HagibisMapping-$(APP_VERSION)-windows.zip"
+else
+	@echo "dist-windows must run on a Windows host (it links the release exes). Cross-check: make windows-check" >&2
+	@exit 1
+endif
 
 .PHONY: help
 help:
@@ -209,6 +256,9 @@ help:
 	@echo "  distclean  clean + remove Makefile"
 	@echo "  check      Run tests"
 	@echo "  coverage   Generate lcov coverage report (requires cargo-llvm-cov)"
+	@echo "  windows-check  Cross type-check the Windows target (any host)"
+	@echo "  windows    Full Windows build (Windows host; else check only)"
+	@echo "  dist-windows   Zip the Windows release exes + install scripts (Windows host)"
 	@echo ""
 	@echo "Variables:"
 	@echo "  RELEASE=1  Build with optimisations"

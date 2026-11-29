@@ -202,49 +202,73 @@ All available targets
 make help
 ```
 
-## Windows runtime status
+## Windows
 
-Windows support is **disabled/experimental at this checkpoint**. The Windows
-backend remains compile-tested code, but no shipped agent or daemon drives it:
-both Windows binaries start, print a deterministic unsupported message, and
-exit nonzero. Windows mapping and suppression must not be treated as working
-or release-ready.
+The Windows runtime is **active** and feature-mirrored to macOS, with one
+architectural difference: instead of a root daemon + per-user agent over Mach
+XPC, Windows uses a **single per-user process** — RawInput with
+`RIDEV_INPUTSINK | RIDEV_EXCLUDE` plus the `WH_KEYBOARD_LL` suppression hook
+run unprivileged, so no elevation and no second process are needed.
 
-The generic Windows `HIDBackend::seize` path is fail-closed and always rejects
-activation. The internal future-only path requires an explicitly pinned
-container and interface identity; it is unreachable from the shipped runtime.
-No coarse VID/PID-only suppression is supported. A future implementation must
-first provide safe pinned container/interface integration, a runtime owner and
-transport, then validate capture and suppression on real hardware.
+| Process | Runs as | Responsibility |
+|---|---|---|
+| `hagibis-agent.exe` | console user (auto-start via HKCU Run key, see below) | Pinned RawInput seize + `WH_KEYBOARD_LL` suppression of the hub's own keys, HID parse, TOFU trust gate, mapping dispatch, `SendInput` injection, per-app profiles (foreground exe name), config + log owner, and the NDJSON 1.0 control plane on the named pipe `\\.\pipe\com.gabrielebaldassarre.override-hub.agent` (ACL: SYSTEM/Administrators/interactive user only). |
+| `hagibis_hub_mapper.exe` | console user | CLI/TUI — same commands as macOS, over the named pipe instead of the Unix socket. No-arg launch on Windows is a line-oriented REPL (`start stop status reload config trust quit`) because there is no termios raw mode. |
+| `hagibis-gui.exe` | console user | Tray app (the Windows counterpart of the Swift menu-bar app): tray icon + menu (Start/Stop, Status, Trust devices, Live monitor, Open config, Open logs, Quit). Pure pipe client — no capture, no injection. |
 
-## Build su Windows
+`hagibis-daemon.exe` is intentionally unused on Windows and exits with a
+message pointing at `hagibis-agent.exe`.
 
-Prerequisiti minimi:
+### Paths (Windows)
 
-- **Rust toolchain** con target MSVC: installa via [rustup](https://rustup.rs)
-  e seleziona il toolchain `stable-x86_64-pc-windows-msvc`.
-- **Visual Studio Build Tools** (o Visual Studio) con il workload
-  "Sviluppo desktop in C++" — serve il linker MSVC (`link.exe`) e gli
-  header Windows SDK.
+- Config: `%APPDATA%\override-hub\config.toml` (same TOML schema as macOS;
+  `[[device.seize]]` identity pins use `container_id` + `interface_id` on Windows
+  instead of `location_id`)
+- Logs: `%LOCALAPPDATA%\override-hub\logs\hagibis.log`
+- Control plane: `\\.\pipe\com.gabrielebaldassarre.override-hub.agent`
 
-Comandi (da PowerShell, nella root del progetto):
+### Onboarding (first launch on Windows)
 
-```powershell
-.\scripts\build.ps1            # cargo build (debug)
-.\scripts\build.ps1 -Release   # cargo build --release
-.\scripts\test.ps1             # cargo test --lib
-.\scripts\test.ps1 -Filter foo # test che matchano "foo"
-.\scripts\coverage.ps1         # cargo llvm-cov --lib --lcov
-```
+1. Build on a Windows host (`scripts\build.ps1 -Release`) and install
+   per-user (no admin needed):
+   `powershell -ExecutionPolicy Bypass -File scripts\install.ps1 [-StartGui]`.
+   This copies the exes to `%LOCALAPPDATA%\Programs\HagibisMapping`, registers
+   `HagibisMappingAgent` in the HKCU Run key, and starts the agent. To remove:
+   `scripts\uninstall.ps1`.
+2. Connect the hub, then **discover and trust it explicitly** (TOFU, same as
+   macOS — pending entries never seize):
+   ```powershell
+   hagibis_hub_mapper.exe discover --config-index 0
+   hagibis_hub_mapper.exe discover --config-index 0 --pin --identity-index 0
+   ```
+   The pin stores the SetupAPI container id + exact RawInput interface path;
+   `seize_pinned` revalidates the container id against the present device
+   before registering any exclusion or hook.
+3. Start the engine: `hagibis_hub_mapper.exe start` (or tray menu → Start).
+4. Edit mappings in `%APPDATA%\override-hub\config.toml`. Per-app profiles
+   match on the foreground **executable stem** (e.g. `app_id = "chrome"`),
+   not a bundle id.
 
-`cargo check`/`cargo test` keep the Windows backend and future identity tests
-meaningful, but passing compilation is not a runtime feature claim. The
-Windows agent/daemon stubs deliberately do not provide mapping; the named-pipe
-transport, native runtime owner, and GUI are future work.
+### Build / cross-check
 
-Future Windows integration must first add config container/interface identity,
-define the runtime owner, wire only the exact pinned-identity path, and verify
-the behavior on real hub hardware before enabling any shipped entry point.
+- On Windows: `scripts\build.ps1 -Release` (or `make windows` /
+  `make dist-windows` under MSYS/MinGW, which sets `TARGET_OS=windows`).
+- From any host (CI gate, no linker needed): `make windows-check` runs
+  `cargo check --target x86_64-pc-windows-msvc --bins --all-targets`.
+
+### Known Windows limitations
+
+- RawInput exclusion is usage-wide (keyboard + consumer page), so seize is
+  pinned per container; the first complete pinned entry is authoritative.
+- The low-level keyboard hook can only suppress keyboard-page events; consumer
+  page (media/knob) suppression relies on RawInput exclusion.
+- `SendInput` from a non-elevated process cannot inject into elevated (admin)
+  foreground windows (UIPI) — mappings targeting those windows are dropped by
+  the OS.
+- Brightness uses DDC-CI on external monitors only (no WMI laptop-panel path
+  yet). Sleep/restart/shutdown require `SeShutdownPrivilege`, which an
+  `asInvoker` token normally lacks — they return an explicit error instead of
+  a UAC prompt.
 
 ## Deferred release requirements (macOS)
 

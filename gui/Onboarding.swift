@@ -16,7 +16,9 @@ final class OnboardingController: NSObject {
     static let agentPlist  = "com.gabrielebaldassarre.override-hub.agent.plist"
     static let daemonPlist = "com.gabrielebaldassarre.override-hub.daemon.plist"
 
-    private let delegate: AppDelegate
+    // weak: the AppDelegate owns this controller — a strong ref would be a
+    // retain cycle.
+    private weak var delegate: AppDelegate?
     private var window: NSWindow?
 
     private var agentStatus: NSTextField!
@@ -48,7 +50,7 @@ final class OnboardingController: NSObject {
     func show() {
         if window == nil { build() }
         refreshServices()
-        delegate.refreshTcc()
+        delegate?.refreshTcc()
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
@@ -209,9 +211,9 @@ final class OnboardingController: NSObject {
     }
 
     private func triggerPrompt(_ which: String) {
-        delegate.client.call(.tccTriggerPrompt(which: which)) { result in
+        delegate?.client.call(.tccTriggerPrompt(which: which)) { result in
             if case .failure(let e) = result { NSLog("[gui] TccTriggerPrompt(\(which)) failed: \(e.message)") }
-            self.delegate.refreshTcc()
+            self.delegate?.refreshTcc()
         }
     }
 

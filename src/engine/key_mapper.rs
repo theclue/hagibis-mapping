@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crate::config::{ButtonMappingSet, Config, TargetEvent};
 use crate::hid::KeyCode;
 
@@ -9,14 +11,25 @@ impl ConfigKeyMapper {
     /// If a profile matches, its mappings are merged onto the default
     /// (missing fields inherit the default value).
     pub fn resolve(config: &Config, focused_app_id: Option<&str>) -> ButtonMappingSet {
+        ConfigKeyMapper::resolve_ref(config, focused_app_id).into_owned()
+    }
+
+    /// Borrowed variant of [`ConfigKeyMapper::resolve`] for hot paths (one call
+    /// per HID report): when no profile matches it returns
+    /// `Cow::Borrowed(&config.default)` — no clone. Only a matching profile
+    /// needs the owned merged set (`Cow::Owned`).
+    pub fn resolve_ref<'a>(
+        config: &'a Config,
+        focused_app_id: Option<&str>,
+    ) -> Cow<'a, ButtonMappingSet> {
         if let Some(app_id) = focused_app_id {
             for p in &config.profiles {
                 if p.app_id == app_id {
-                    return p.mappings.merge(&config.default);
+                    return Cow::Owned(p.mappings.merge(&config.default));
                 }
             }
         }
-        config.default.clone()
+        Cow::Borrowed(&config.default)
     }
 
     /// Map a hub keyboard [`KeyCode`] to its target event.
@@ -128,5 +141,86 @@ mod tests {
         assert!(ConfigKeyMapper::map_keycode(KeyCode::BTN_TOP_LEFT_HOLD, &mapping).is_some());
         assert!(ConfigKeyMapper::map_keycode(KeyCode::BTN_BOTTOM_RIGHT, &mapping).is_none());
         assert!(ConfigKeyMapper::map_keycode(KeyCode(0x99), &mapping).is_none());
+    }
+
+    // ── resolve_ref ──────────────────────────────────────────────────────
+
+    #[test]
+    fn resolve_ref_borrows_default_when_no_profile_matches() {
+        let cfg = test_config();
+        // No focus → borrowed default, no clone.
+        match ConfigKeyMapper::resolve_ref(&cfg, None) {
+            Cow::Borrowed(m) => assert!(std::ptr::eq(m, &cfg.default)),
+            Cow::Owned(_) => panic!("expected borrowed default"),
+        }
+        // Unknown app → borrowed default.
+        match ConfigKeyMapper::resolve_ref(&cfg, Some("com.unknown.App")) {
+            Cow::Borrowed(m) => assert!(std::ptr::eq(m, &cfg.default)),
+            Cow::Owned(_) => panic!("expected borrowed default"),
+        }
+    }
+
+    #[test]
+    fn resolve_ref_owned_merged_when_profile_matches() {
+        let mut cfg = test_config();
+        cfg.profiles.push(Profile {
+            app_id: "com.app.Term".into(),
+            app_name: "Term".into(),
+            mappings: ButtonMappingSet {
+                button_top_left: Some(TargetEvent::Keyboard {
+                    binding: "Cmd+N".into(),
+                    label: "TermWin".into(),
+                }),
+                button_top_left_hold: None,
+                button_bottom_right: None,
+                button_bottom_right_hold: None,
+                play_pause: None,
+                knob_cw: None,
+                knob_ccw: None,
+                knob_click: None,
+            },
+        });
+        match ConfigKeyMapper::resolve_ref(&cfg, Some("com.app.Term")) {
+            Cow::Owned(m) => {
+                // Override applied, missing fields inherited from default.
+                assert_eq!(m.button_top_left.as_ref().unwrap().label(), "TermWin");
+                assert_eq!(m.button_top_left_hold.as_ref().unwrap().label(), "Cmd+T");
+            }
+            Cow::Borrowed(_) => panic!("expected owned merged set for matching profile"),
+        }
+    }
+
+    #[test]
+    fn resolve_matches_resolve_ref_into_owned() {
+        let mut cfg = test_config();
+        cfg.profiles.push(Profile {
+            app_id: "com.app.Term".into(),
+            app_name: "Term".into(),
+            mappings: ButtonMappingSet {
+                button_top_left: Some(TargetEvent::Keyboard {
+                    binding: "Cmd+N".into(),
+                    label: "TermWin".into(),
+                }),
+                button_top_left_hold: None,
+                button_bottom_right: None,
+                button_bottom_right_hold: None,
+                play_pause: None,
+                knob_cw: None,
+                knob_ccw: None,
+                knob_click: None,
+            },
+        });
+        for app in [None, Some("com.unknown.App"), Some("com.app.Term")] {
+            let via_resolve = ConfigKeyMapper::resolve(&cfg, app);
+            let via_ref = ConfigKeyMapper::resolve_ref(&cfg, app).into_owned();
+            assert_eq!(
+                via_resolve.button_top_left.as_ref().map(|e| e.label()),
+                via_ref.button_top_left.as_ref().map(|e| e.label()),
+            );
+            assert_eq!(
+                via_resolve.knob_cw.as_ref().map(|e| e.label()),
+                via_ref.knob_cw.as_ref().map(|e| e.label()),
+            );
+        }
     }
 }

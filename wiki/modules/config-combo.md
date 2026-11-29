@@ -5,7 +5,7 @@ category: "modules"
 source_files:
   - "src/config/combo.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Combo String Parser
@@ -21,6 +21,22 @@ The module handles two concerns that are often tangled: (1) parsing the human-re
 | File | Role |
 |------|------|
 | `src/config/combo.rs` | Full implementation: parser, key-to-VK mapping, and unit tests |
+
+## Dependencies
+
+```mermaid
+graph LR
+    Config["Config and key-binding strings"] --> Parser["parse_combo"]
+    Parser --> Mapper["key_to_vk"]
+    Parser --> Result["ParsedCombo"]
+    Mapper --> Mac["macOS Carbon VK codes"]
+    Mapper --> Windows["Windows Virtual-Key codes"]
+    Mac --> Result
+    Windows --> Result
+    Result --> Backends["Input simulation and matching"]
+```
+
+The module has no third-party crate dependencies. Internally, `parse_combo` delegates key-name resolution to `key_to_vk`; compile-time target selection supplies either the macOS Carbon or Windows mapping, and the resulting `ParsedCombo` is consumed by input simulation and matching code.
 
 ## Public API
 

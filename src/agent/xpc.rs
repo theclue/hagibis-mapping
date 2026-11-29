@@ -35,6 +35,7 @@ use crate::daemon::xpc_ffi;
 use crate::hid::Report;
 use crate::hid::parser::parse;
 
+use super::link::LinkStatus;
 use super::tofu::{DeviceKey, Usage};
 
 // ── Client-only libxpc bindings (resolved through libSystem's re-export) ─────
@@ -123,75 +124,6 @@ impl AgentFrame {
     }
 }
 
-/// Parse the daemon's documented raw device id (`0x` plus eight uppercase
-/// hexadecimal digits).  No normalization is performed at this boundary.
-pub fn parse_raw_device_id(s: &str) -> Option<u64> {
-    (s.len() == 10
-        && s.as_bytes().starts_with(b"0x")
-        && s[2..]
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'A'..=b'F').contains(&b)))
-    .then(|| u64::from_str_radix(&s[2..], 16).ok())
-    .flatten()
-}
-
-#[cfg(test)]
-fn parse_location_id(s: &str) -> u64 {
-    parse_raw_device_id(s).unwrap_or(0)
-}
-
-/// Parse the agent's canonical trust identifier. Components are lowercase,
-/// fixed-width hexadecimal values and the string has no surrounding space.
-pub fn parse_canonical_device_id(s: &str) -> Option<DeviceKey> {
-    let parts: Vec<_> = s.split(':').collect();
-    if parts.len() != 3
-        || parts
-            .iter()
-            .any(|p| p.len() < 3 || p.as_bytes()[0..2] != *b"0x")
-        || parts[0].len() != 6
-        || parts[1].len() != 6
-        || parts[2].len() != 10
-        || parts.iter().any(|p| {
-            p[2..]
-                .bytes()
-                .any(|b| !(b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
-        })
-    {
-        return None;
-    }
-    Some(DeviceKey {
-        vid: u32::from_str_radix(&parts[0][2..], 16).ok()?,
-        pid: u32::from_str_radix(&parts[1][2..], 16).ok()?,
-        location: u32::from_str_radix(&parts[2][2..], 16).ok()? as u64,
-    })
-}
-
-/// Fields of `status_reply` (names mirror `daemon/mod.rs::on_status`).
-#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize)]
-pub struct DaemonStatus {
-    pub console_uid: u64,
-    pub agent_connected: bool,
-    /// 0 = off, 1 = active (daemon SEIZE_OFF/SEIZE_ACTIVE).
-    pub seize_state: u64,
-    pub captured: u64,
-    pub forwarded: u64,
-    pub dropped_no_console_agent: u64,
-    pub raw_queue_lost: u64,
-    pub rejected_low_uid: u64,
-    pub evictions: u64,
-    pub policy_rejects: u64,
-    pub send_errors: u64,
-    pub seize_opens: u64,
-    pub seize_failures: u64,
-    pub grace_left_s: u64,
-}
-
-impl DaemonStatus {
-    pub fn seize_active(&self) -> bool {
-        self.seize_state == 1
-    }
-}
-
 /// Everything the event handler can learn from the daemon.
 #[derive(Debug, Clone)]
 pub enum DaemonEvent {
@@ -211,7 +143,7 @@ pub enum DaemonEvent {
     Status {
         id: u64,
         ok: bool,
-        status: DaemonStatus,
+        status: LinkStatus,
         error: Option<String>,
     },
     SeizeSetReply {
@@ -723,6 +655,8 @@ fn decode_dictionary(dict: xpc_ffi::xpc_object_t) -> DaemonEvent {
                         location: get_u64(item, "location") as u32,
                         product,
                         serial: get_str(item, "serial"),
+                        container_id: get_str(item, "container_id"),
+                        interface_id: get_str(item, "interface_id"),
                     };
                     if identity.validate().is_err() {
                         return DaemonEvent::Other("malformed discovery identity".into());
@@ -783,7 +717,7 @@ fn decode_status(
     DaemonEvent::Status {
         id,
         ok: get_u64(dict, "ok") == 1,
-        status: DaemonStatus {
+        status: LinkStatus {
             console_uid: get_u64(dict, "console_uid"),
             agent_connected: get_u64(dict, "agent_connected") == 1,
             seize_state: get_u64(dict, "seize_state"),
@@ -822,8 +756,48 @@ unsafe fn decode_inbound(obj: xpc_ffi::xpc_object_t) -> DaemonEvent {
     }
 }
 
-fn client_event(generation: u64, object: xpc_ffi::xpc_object_t) {
+/// The daemon is a root LaunchDaemon (system domain; the dev fallback runs
+/// it under `sudo`), so the peer of our Mach-service connection must be
+/// root. A non-root peer holding the service name is an impersonator.
+pub const EXPECTED_DAEMON_EUID: u32 = 0;
+
+/// Pure peer-admission kernel for the agent-side channel: the XPC peer must
+/// be root, and the audit token must agree with the connection's euid/pid
+/// getters (audit_token_t: euid = word 1, pid = word 5 — the same offsets
+/// the daemon checks in `daemon::mod`).
+pub fn daemon_peer_is_root(euid: u32, pid: i32, audit: &[u32; 8]) -> bool {
+    pid > 0
+        && euid == EXPECTED_DAEMON_EUID
+        && audit[1] == EXPECTED_DAEMON_EUID
+        && audit[5] as i32 == pid
+}
+
+/// Read the peer identity off a live connection and apply
+/// [`daemon_peer_is_root`].
+fn peer_is_root_daemon(conn: xpc_ffi::xpc_connection_t) -> bool {
+    let euid = unsafe { xpc_ffi::xpc_connection_get_euid(conn) };
+    let pid = unsafe { xpc_ffi::xpc_connection_get_pid(conn) };
+    let mut audit = [0u32; 8];
+    unsafe { xpc_ffi::xpc_connection_get_audit_token(conn, &mut audit) };
+    daemon_peer_is_root(euid, pid, &audit)
+}
+
+fn client_event(generation: u64, conn: xpc_ffi::xpc_connection_t, object: xpc_ffi::xpc_object_t) {
     if object.is_null() {
+        return;
+    }
+    // Authenticate the peer before trusting any message: only the root
+    // daemon may speak on this channel. A non-root peer means the Mach
+    // service name was shadowed — treat the link as dead so the pipeline
+    // tears down and reconnects with backoff.
+    if unsafe { xpc_ffi::xpc_get_type(object) } == unsafe { xpc_ffi::_xpc_type_dictionary }
+        && !peer_is_root_daemon(conn)
+    {
+        crate::logging::warn_log(
+            "agent-xpc",
+            "rejecting XPC message from non-root peer (Mach service impersonation?)",
+        );
+        publish_if_current(generation, DaemonEvent::Terminal);
         return;
     }
     publish_if_current(generation, unsafe { decode_inbound(object) });
@@ -897,14 +871,18 @@ impl Client {
     /// event-handler error path handles later failures.
     pub fn connect(service: &str) -> Option<Client> {
         let generation = NEXT_GENERATION.fetch_add(1, Ordering::AcqRel) + 1;
-        let block =
-            RcBlock::new(move |object: xpc_ffi::xpc_object_t| client_event(generation, object));
         let name = CString::new(service).ok()?;
         let conn =
             unsafe { xpc_connection_create_mach_service(name.as_ptr(), std::ptr::null_mut(), 0) };
         if conn.is_null() {
             return None;
         }
+        // The handler captures the connection so it can authenticate the
+        // peer (euid/pid/audit token) before accepting any message — same
+        // capture pattern the daemon uses for its slot handlers.
+        let block = RcBlock::new(move |object: xpc_ffi::xpc_object_t| {
+            client_event(generation, conn, object)
+        });
         ACTIVE_GENERATION.store(generation, Ordering::Release);
         unsafe {
             xpc_ffi::xpc_connection_set_event_handler(conn, RcBlock::as_ptr(&block) as *const _);
@@ -1111,14 +1089,6 @@ mod tests {
     }
 
     #[test]
-    fn parse_location_id_tolerates_daemon_and_garbage() {
-        assert_eq!(parse_location_id("0x01A2B3C4"), 0x01A2B3C4);
-        assert_eq!(parse_location_id("0x00000000"), 0);
-        assert_eq!(parse_location_id(""), 0);
-        assert_eq!(parse_location_id("nonsense"), 0);
-    }
-
-    #[test]
     fn raw_device_id_must_match_location_exactly() {
         assert!(crate::xpc_schema::raw_report_device_id_matches(
             "0x01A2B3C4",
@@ -1132,6 +1102,27 @@ mod tests {
             "0x01a2b3c4",
             0x01A2B3C4
         ));
+    }
+
+    #[test]
+    fn daemon_peer_must_be_root_with_consistent_audit_token() {
+        let mut audit = [0u32; 8];
+        audit[1] = 0; // euid word
+        audit[5] = 4242; // pid word
+        assert!(daemon_peer_is_root(0, 4242, &audit));
+        // Same-user impersonator (console user 501):
+        let mut audit501 = [0u32; 8];
+        audit501[1] = 501;
+        audit501[5] = 4242;
+        assert!(!daemon_peer_is_root(501, 4242, &audit501));
+        // Getter says root but the audit token disagrees (stale/pid reuse):
+        let mut stale = [0u32; 8];
+        stale[1] = 0;
+        stale[5] = 9999;
+        assert!(!daemon_peer_is_root(0, 4242, &stale));
+        // Unset/garbage identity (connection not yet established):
+        assert!(!daemon_peer_is_root(0, 0, &[0u32; 8]));
+        assert!(!daemon_peer_is_root(u32::MAX, -1, &[0u32; 8]));
     }
 
     #[test]

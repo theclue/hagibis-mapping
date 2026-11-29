@@ -1,228 +1,133 @@
 ---
 title: "Core Event Engine"
-description: "Routes parsed HID reports through per-app profiles and injects remapped input events into the OS"
+description: "Per-user agent pipeline for trusted HID report dispatch, focused-app mapping, and macOS event injection"
 category: "modules"
 source_files:
   - "src/engine/mod.rs"
   - "src/engine/dispatcher.rs"
-  - "src/engine/key_mapper.rs"
   - "src/engine/injector_util.rs"
+  - "src/engine/key_mapper.rs"
   - "src/engine/keyboard.rs"
   - "src/engine/consumer.rs"
+  - "src/agent/engine.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Core Event Engine
 
 ## Purpose
 
-The Core Event Engine is the central event processing layer. It sits between the [HID parser](../modules/hid.md) (which produces raw `Report` values from USB packets) and the platform-specific [backend injector](../modules/backend.md) (which dispatches keystrokes, media keys, and mouse events into the operating system). Its responsibilities are:
+The production engine is owned by the per-user [daemon-agent](../components/daemon-agent.md). Its `agent-engine` thread owns the XPC client, `Dispatcher`, `CGEventInjector`, and `NSWorkspaceFocus`; these handles do not cross threads. The privileged daemon supplies raw reports over [IPC](../api/ipc-protocol.md), while the agent performs replay checks, device trust validation, [HID](./hid.md) conversion, focused-application mapping, and injection through the [backend](./backend.md).
 
-1. **Keycode resolution** — Map physical hub buttons (`BTN_TOP_LEFT`, `BTN_BOTTOM_RIGHT`, etc.) to configured `TargetEvent` values, respecting per-application profile overrides.
-2. **State tracking** — Track which keys are currently pressed ([`KeyboardHandler`](../modules/engine-keyboard.md)) and which consumer bits have been seen ([`ConsumerHandler`](../modules/engine-consumer.md)) so that events fire only on meaningful transitions (press, not repeat).
-3. **Event injection** — Execute the resolved `TargetEvent` via the `Injector` trait, abstracting over macOS and Windows backends.
-
-The engine has no knowledge of USB HID protocol details and no dependency on any GUI framework — it operates purely on the parsed `Report` enum and the [`Config`](../modules/config.md) struct.
+The lower-level `src/engine` module is the report-to-event layer. It resolves mappings from [configuration](./config.md), tracks input edges, and invokes the `Injector` trait.
 
 ## Key Files
 
 | File | Role |
 |------|------|
-| `src/engine/mod.rs` | Module root; declares sub-modules and re-exports `Dispatcher`. |
-| `src/engine/dispatcher.rs` | Top-level `Dispatcher` struct that routes `Report` variants to the correct handler. |
-| `src/engine/key_mapper.rs` | `ConfigKeyMapper` — resolves the active `ButtonMappingSet` for the focused application and maps individual `KeyCode` values to `TargetEvent`. |
-| `src/engine/injector_util.rs` | `fire()` — generic executor that takes a `TargetEvent` and calls the appropriate `Injector` method. |
-| `src/engine/keyboard.rs` | `KeyboardHandler` — tracks currently pressed keycodes, fires events for newly pressed hub buttons. |
-| `src/engine/consumer.rs` | `ConsumerHandler` — tracks consumer report state, fires events on rising edges (knob turns, play/pause taps). |
+| `src/agent/engine.rs` | Owns the agent engine thread, XPC lifecycle, Ready handshake, seize reconciliation, replay protection, TOFU gate, focus query, and injection objects. |
+| `src/engine/dispatcher.rs` | Resolves the active mapping and routes keyboard, consumer, and MediaKeys reports. |
+| `src/engine/key_mapper.rs` | Merges the first matching application profile over default mappings and maps hub keycodes. |
+| `src/engine/keyboard.rs` | Tracks pressed keycodes and dispatches newly pressed mapped buttons. |
+| `src/engine/consumer.rs` | Tracks consumer bits and dispatches mapped rising edges. |
+| `src/engine/injector_util.rs` | Executes every `TargetEvent` variant through `Injector`. |
+| `src/engine/mod.rs` | Declares engine submodules, re-exports `Dispatcher`, and provides the test injector. |
 
-## Public API
+## Agent Ownership and XPC Lifecycle
 
-### `Dispatcher`
+`agent::engine::start()` creates one named `agent-engine` thread. The thread constructs its injector, focus query, and dispatcher before entering the reconnecting pipeline.
 
-The main entry point. Created directly (no builder) and called once per parsed HID report.
+Each XPC connection must complete a strict handshake:
 
-```rust
-// src/engine/dispatcher.rs
+1. Connect to the daemon Mach service and assign the client's connection generation.
+2. Clear generation-scoped TOFU and replay state, then send `hello` with the configured protocol.
+3. Enter `AwaitingHello`; any non-terminal event other than the exact, live `hello_reply` for that request ID and generation is a protocol error.
+4. Validate a successful reply with the same protocol, enter `Ready`, then send the desired seize or release request and an initial status request.
 
-pub struct Dispatcher {
-    keyboard: KeyboardHandler,
-    consumer: ConsumerHandler,
-}
+Commands requiring the daemon are rejected until Ready. A second hello after Ready is invalid. Terminal events clear connection-scoped state and pending requests, then the agent reconnects with exponential backoff from two to thirty seconds.
 
-impl Dispatcher {
-    pub fn new() -> Self;
+## Seize Configuration and Reconciliation
 
-    pub fn dispatch(
-        &mut self,
-        report: &Report,
-        config: &Config,
-        focused_app_id: Option<&str>,
-        injector: &dyn Injector,
-    ) -> Result<(), Error>;
-}
-```
+`build_seize_json()` forwards only explicit `[[device.seize]]` entries whose identity trust is `Pinned`. A match must have valid vendor ID, product ID, usage page, usage, and a nonzero pinned location. The `0x0c76:0x1710` device additionally requires a nonempty product pin. Partial, blocked, unconfigured, or otherwise unusable entries are skipped; if no usable match remains, the desired operation is `release` rather than an empty `seize_set`.
 
-`dispatch()` matches on the `Report` enum:
-- `Report::Keyboard(kb)` — delegates to `KeyboardHandler::handle()`.
-- `Report::Consumer(c)` — delegates to `ConsumerHandler::handle()`.
-- All other variants (`MediaKeys`, `Vendor`, `Unknown`) are silently ignored.
+The daemon still enforces its compiled allowlist. Accepted and refused seize replies update `DaemonMirror.last_seize_error` and emit policy diagnostics. After every handshake the agent re-sends desired state from `engine_on` and current configuration, then polls daemon status every five seconds. Status replies are accepted only for an unexpired pending request with the exact ID, kind, and connection generation. A failed status reply never replaces the last complete snapshot.
 
-Before dispatching, it calls `ConfigKeyMapper::resolve()` once to obtain the `ButtonMappingSet` for the active app; the same mapping is shared by both handlers in a single cycle.
+The mirror records connectivity, negotiation details, daemon status, policy rejection counts, and the latest seize error. A transition to active seize emits `DeviceSeized`; increased policy rejects are logged. The externally reported engine state follows the reconciled flags: `stopped` when disabled, `error` after repeated link failure, `starting` while enabled but not actively seized, and `running` when daemon status reports an active seize.
 
-### `ConfigKeyMapper`
-
-Stateless utility with two static methods. No instance is ever created.
-
-```rust
-// src/engine/key_mapper.rs
-
-impl ConfigKeyMapper {
-    /// Return the ButtonMappingSet that applies for the given focused app.
-    /// Iterates config.profiles in order; the first match wins and is
-    /// merged onto config.default (missing fields inherit defaults).
-    pub fn resolve(config: &Config, focused_app_id: Option<&str>) -> ButtonMappingSet;
-
-    /// Map a hub KeyCode to its TargetEvent using the resolved mapping.
-    /// Returns None for unrecognised keycodes.
-    pub fn map_keycode(kc: KeyCode, mapping: &ButtonMappingSet) -> Option<&TargetEvent>;
-}
-```
-
-`resolve()` logic:
-- If `focused_app_id` is `Some(id)`, iterate `config.profiles` and return the first profile whose `app_id` matches, merged onto `config.default` via `ButtonMappingSet::merge()`.
-- If no match (or `focused_app_id` is `None`), return `config.default` as-is.
-
-`map_keycode()` matches on the four hub button keycodes:
-
-| KeyCode | Mapping field |
-|---------|---------------|
-| `KeyCode::BTN_TOP_LEFT` | `mapping.button_top_left` |
-| `KeyCode::BTN_TOP_LEFT_HOLD` | `mapping.button_top_left_hold` |
-| `KeyCode::BTN_BOTTOM_RIGHT` | `mapping.button_bottom_right` |
-| `KeyCode::BTN_BOTTOM_RIGHT_HOLD` | `mapping.button_bottom_right_hold` |
-
-All other `KeyCode` values return `None`.
-
-### `fire()`
-
-Generic event executor. Called by both `KeyboardHandler` and `ConsumerHandler` after mapping.
-
-```rust
-// src/engine/injector_util.rs
-
-pub fn fire(event: &TargetEvent, injector: &dyn Injector) -> Result<(), Error>;
-```
-
-Dispatches on each `TargetEvent` variant:
-
-| Variant | Injector call |
-|---------|---------------|
-| `TargetEvent::Keyboard { binding }` | Parses `binding` via [`combo::parse_combo()`](../modules/config-combo.md), then either `inject_key_combo(vk, mods)` (if modifiers present) or `inject_key(vk, true)` / `inject_key(vk, false)` for a plain press-and-release. |
-| `TargetEvent::MediaKey { key_type }` | `inject_media_key(key_type)` |
-| `TargetEvent::SystemEvent { subtype, data }` | `inject_system_event(subtype, data)` |
-| `TargetEvent::MouseMove { dx, dy }` | `inject_mouse_move(dx, dy)` |
-| `TargetEvent::MouseClick { button, x, y }` | `inject_mouse_click(button, x, y)` |
-| `TargetEvent::MouseScroll { dx, dy }` | `inject_mouse_scroll(dx, dy)` |
-
-On parse failure for a `Keyboard` event, returns [`Error::Config`](../modules/error.md) with the invalid binding string.
-
-### `KeyboardHandler`
-
-Tracks the set of currently pressed `KeyCode` values. On each `handle()` call it diffs the incoming report against the previous set and only fires events for newly pressed keys (avoids repeat injection while a button is held).
-
-```rust
-// src/engine/keyboard.rs (implied, not re-exported at crate level)
-
-pub struct KeyboardHandler { /* HashSet<KeyCode> */ }
-
-impl KeyboardHandler {
-    pub fn new() -> Self;
-    pub fn handle(
-        &mut self,
-        report: &KeyboardReport,
-        mapping: &ButtonMappingSet,
-        injector: &dyn Injector,
-    ) -> Result<(), Error>;
-}
-```
-
-### `ConsumerHandler`
-
-Tracks the last-seen consumer bits byte. On each `handle()` call it detects rising edges (0→1 transitions) on four bit positions:
-
-| Bit mask | Mapping field |
-|----------|---------------|
-| `0x01` (Vol+) | `mapping.knob_cw` |
-| `0x02` (Vol-) | `mapping.knob_ccw` |
-| `0x04` (Mute) | `mapping.knob_click` |
-| `0x40` (Play/Pause) | `mapping.play_pause` |
-
-Only rising edges fire. A bit that stays high across consecutive reports does not re-trigger.
-
-```rust
-// src/engine/consumer.rs (implied, not re-exported at crate level)
-
-pub struct ConsumerHandler { /* last: u8 */ }
-
-impl ConsumerHandler {
-    pub fn new() -> Self;
-    pub fn handle(
-        &mut self,
-        report: &ConsumerReport,
-        mapping: &ButtonMappingSet,
-        injector: &dyn Injector,
-    ) -> Result<(), Error>;
-}
-```
-
-## Dependencies
-
-The engine depends on three crate-level subsystems described by the following module relationships:
+## Trusted Report Pipeline
 
 ```mermaid
 graph LR
-    Engine["Engine"] --> Config["Config"]
-    Engine --> HID["HID Parser"]
-    Engine --> Backend["Backend"]
-    Config --> Engine
-    HID --> Engine
-    Backend --> Engine
+    Daemon["Privileged daemon"] -->|"XPC raw_report"| Agent["Per-user agent engine"]
+    Agent --> Replay["Generation and sequence gate"]
+    Replay --> TOFU["TOFU identity gate"]
+    TOFU --> HID["HID Report conversion"]
+    HID --> Dispatcher["Dispatcher and edge handlers"]
+    Config["Config and app profiles"] --> Dispatcher
+    Focus["NSWorkspace focus"] --> Dispatcher
+    Dispatcher --> Backend["CGEvent injector"]
 ```
 
-- **Engine → Config** — reads `Config` (default `ButtonMappingSet`, `profiles` list) and `TargetEvent`/`ButtonMappingSet` data types to perform resolution and mapping.
-- **Engine → HID** — consumes `Report`, `KeyCode`, `KeyboardReport`, `ConsumerReport` types from the HID parser as input.
-- **Engine → Backend** — calls `Injector` trait methods and (indirectly through the dispatch caller) uses `FocusQuery` to obtain the foreground app ID.
+### Replay Protection
 
-The reverse edges indicate that these modules define types the engine depends on; the engine itself is only consumed by the top-level main loop that calls `Dispatcher::dispatch()` in a cycle.
+Before identity evaluation or parsing, `RawReportSequences` validates each frame against the active XPC generation. Sequence numbers must be nonzero and advance independently for each `(vid, pid, usage_page, usage, location)` interface. Duplicate and stale values are rejected; wrapping progression is accepted when the wrapping delta is in the forward half of the `u64` range. Reconnects reset sequence history, and frames from an old generation are rejected.
 
-## Usage Example
+### TOFU Before Parse and Dispatch
 
-The engine is used from the main application loop. After a HID report is parsed from raw USB data, the `Dispatcher` routes it through the mapping pipeline using the [`config.toml`](../config/config-toml.md) file:
+After replay acceptance, `handle_frame()` records the observed interface identity. A first sighting emits `DeviceAttached` and `TrustPinRequest`. If the engine is stopped, this observation still occurs for accounting, but the frame is dropped without injection.
+
+While running, `tofu::evaluate_observed()` compares the frame identity with configuration. Rejected or mismatched identities are counted, logged, and announced once through `DeviceRejected`. Only `Decision::Accept` reaches `AgentFrame::to_report()`, the focus query, and `Dispatcher::dispatch()`. Thus an untrusted frame is never parsed into an actionable report or injected.
+
+## Dispatch and Input State
+
+`Dispatcher::dispatch()` calls `ConfigKeyMapper::resolve()` for every accepted report. The first profile whose `app_id` equals the focused application's ID is merged over `config.default`; otherwise the default mapping is cloned. `map_keycode()` recognizes the top-left, top-left-hold, bottom-right, and bottom-right-hold hub keycodes.
+
+Report behavior is edge-based:
+
+| Report | Behavior |
+|--------|----------|
+| `Keyboard` | `KeyboardHandler` diffs the current key set against its previous set and fires only newly pressed mapped keys. Releases and held keys do not fire. |
+| `Consumer` | `ConsumerHandler` fires rising edges for `0x01` knob clockwise, `0x02` knob counterclockwise, `0x04` knob click, and `0x40` play/pause. |
+| `MediaKeys` | The Interface 2 `play` flag dispatches the `play_pause` mapping on its rising edge. Held and release reports do not fire; the other MediaKeys flags are currently logged but not mapped. |
+| `Vendor` or `Unknown` | No dispatch action. |
+
+When paused by `EngineStop` (`engine_on == false`), the pipeline reports `stopped`, remains connected, and continues status polling and observation accounting. Its desired state is release, and frames cannot reach TOFU evaluation, dispatch, or injection. Discovery is allowed only after the handshake when both desired and reconciled seize state are stopped.
+
+## Focus and Injection
+
+For every trusted frame, `NSWorkspaceFocus::focused_app()` supplies the application ID used for profile selection. `injector_util::fire()` then translates the selected `TargetEvent` through the agent-owned `CGEventInjector`:
+
+| Target event | Injection |
+|--------------|-----------|
+| `Keyboard` with modifiers | Parse the binding and call `inject_key_combo`. |
+| Plain `Keyboard` | Parse the binding, then inject key down followed by key up. |
+| `MediaKey` | `inject_media_key`. |
+| `SystemEvent` | `inject_system_event`. |
+| `MouseMove` | `inject_mouse_move`. |
+| `MouseClick` | `inject_mouse_click`. |
+| `MouseScroll` | `inject_mouse_scroll`. |
+
+Invalid keyboard bindings return a configuration error. Accessibility permission is checked during status cycles; denial emits `TccDenied`, and individual dispatch failures are logged without terminating the engine loop.
+
+## Public API
+
+The module root re-exports `Dispatcher`. The agent-facing helpers expose the engine thread and status data:
 
 ```rust
-// Hypothetical main loop — not in the engine module itself.
+pub use dispatcher::Dispatcher;
 
-let mut dispatcher = Dispatcher::new();
-let config = Config::load("config.toml").unwrap();
-let focus_query = SomeBackend::focus_query();
-let injector = SomeBackend::injector();
-
-loop {
-    // 1. Read raw HID data from the seized device
-    let raw_report = device.read_report().unwrap();
-
-    // 2. Parse into a typed Report
-    let report = hid::parser::parse(&raw_report).unwrap();
-
-    // 3. Query the foreground application
-    let focused_app_id = focus_query
-        .focused_app()
-        .map(|app| app.id);
-
-    // 4. Dispatch: resolve mapping, track state, fire events
-    dispatcher.dispatch(&report, &config, focused_app_id.as_deref(), &*injector).unwrap();
-}
+pub fn start(shared: Arc<Shared>, cmd_rx: Receiver<OutCmd>) -> JoinHandle<()>;
+pub fn build_seize_json(config: &Config) -> Option<String>;
+pub fn device_entries(shared: &Shared) -> Vec<Value>;
 ```
 
-This same pattern applies on any platform. The `ConfigKeyMapper::resolve()` call is made internally by `dispatch()` using the `focused_app_id` parameter; callers only need to provide it.
+`device_entries()` combines complete persisted identities with currently observed, unconfigured identities for trust-list and engine-status RPC responses.
+
+## Dependencies
+
+- [Daemon-agent](../components/daemon-agent.md) — owns the per-user runtime and communicates with the privileged report source.
+- [HID](./hid.md) — defines typed reports and hub keycodes.
+- [Backends](./backend.md) — provides `FocusQuery` and `Injector`; the agent uses the [macOS backend](./backend-macos.md).
+- [Configuration](./config.md) — supplies device trust entries, default mappings, and application profiles; see the [TOML reference](../config/config-toml.md).
+- [IPC protocol](../api/ipc-protocol.md) — carries hello, seize, release, status, discovery, and raw-report messages.

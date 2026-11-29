@@ -5,14 +5,14 @@ category: "modules"
 source_files:
   - "src/error.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Error Handling
 
 ## Purpose
 
-The `error` module defines a single `Error` enum that serves as the unified error type for the entire application. Every module — [backend](../modules/backend.md), [engine](../modules/engine.md), [config](../modules/config.md), logging, and [CLI](../modules/cli.md) — returns `Result<_, Error>`, ensuring that callers at every level can propagate, match on, or display errors with a consistent interface. The module does **not** depend on the `thiserror` crate; `Display` and `From` are implemented manually.
+The `error` module defines a single `Error` enum that serves as the unified error type for the entire application. Every module — [backend](./backend.md), [engine](./engine.md), [config](./config.md), [logging](./logging.md), and [CLI](./cli.md) — returns `Result<_, Error>`, ensuring that callers at every level can propagate, match on, or display errors with a consistent interface. The module does **not** depend on the `thiserror` crate; `Display` and `From` are implemented manually.
 
 ## Key Files
 

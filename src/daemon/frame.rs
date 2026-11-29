@@ -213,6 +213,11 @@ pub fn build_discovery_reply(
     error: Option<&str>,
     identities: &[DeviceIdentity],
 ) -> xpc_ffi::xpc_object_t {
+    // Invariant (enforced below): status "complete" requires non-empty
+    // identities and no error; "error"/"timeout" require an error and EMPTY
+    // identities. Callers (e.g. a timed-out discovery with a late success)
+    // must discard the identities — otherwise the builder returns NULL and
+    // the agent never sees a discover_reply.
     if request_id == 0
         || discovery_id == 0
         || lease_id == 0
@@ -480,6 +485,92 @@ mod tests {
                 xpc_ffi::xpc_dictionary_get_string(dict, b"no_such_key\0".as_ptr() as *const _);
             assert!(missing.is_null());
             xpc_ffi::xpc_release(dict);
+        }
+    }
+
+    fn sample_identity() -> DeviceIdentity {
+        DeviceIdentity {
+            location_id: 0x01A2B3C4,
+            vid: 0x0C76,
+            pid: 0x1710,
+            usage_page: 12,
+            usage: 1,
+            product: "Hub".into(),
+            serial: Some("S1".into()),
+        }
+    }
+
+    /// The discover_reply builder's wire invariant: a timed-out reply must
+    /// carry EMPTY identities (a late success combined with status=timeout
+    /// would make the builder return NULL and the reply would never be sent).
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn discovery_reply_builder_enforces_status_identities_contract() {
+        let ids = vec![sample_identity()];
+        unsafe {
+            // timeout + empty identities + error ⇒ valid, non-NULL.
+            let timeout = build_discovery_reply(
+                1,
+                2,
+                3,
+                xpc_schema::MAX_DISCOVERY_TTL_NS,
+                "timeout",
+                Some("discovery timeout"),
+                &[],
+            );
+            assert!(!timeout.is_null());
+            assert_eq!(
+                cstr(xpc_ffi::xpc_dictionary_get_string(
+                    timeout,
+                    b"status\0".as_ptr() as *const _
+                )),
+                "timeout"
+            );
+            assert!(xpc_ffi::xpc_dictionary_get_value(timeout, b"results\0".as_ptr() as *const _)
+                .is_null());
+            xpc_ffi::xpc_release(timeout);
+
+            // timeout + non-empty identities ⇒ invalid ⇒ NULL (never sent).
+            let bad = build_discovery_reply(
+                1,
+                2,
+                3,
+                xpc_schema::MAX_DISCOVERY_TTL_NS,
+                "timeout",
+                Some("discovery timeout"),
+                &ids,
+            );
+            assert!(bad.is_null());
+
+            // complete + non-empty identities ⇒ valid, carries results.
+            let complete = build_discovery_reply(
+                1,
+                2,
+                3,
+                xpc_schema::MAX_DISCOVERY_TTL_NS,
+                "complete",
+                None,
+                &ids,
+            );
+            assert!(!complete.is_null());
+            assert!(!xpc_ffi::xpc_dictionary_get_value(
+                complete,
+                b"results\0".as_ptr() as *const _
+            )
+            .is_null());
+            xpc_ffi::xpc_release(complete);
+
+            // complete + empty identities ⇒ invalid ⇒ NULL.
+            let bad_complete = build_discovery_reply(
+                1,
+                2,
+                3,
+                xpc_schema::MAX_DISCOVERY_TTL_NS,
+                "complete",
+                None,
+                &[],
+            );
+            assert!(bad_complete.is_null());
         }
     }
 }

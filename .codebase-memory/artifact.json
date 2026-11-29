@@ -1,11 +1,11 @@
 {
     "schema_version": 1,
-    "commit": "c01e1204bf6d43b5423e089e345d7926f99d4ae7",
-    "indexed_at": "2026-07-01T16:10:15Z",
+    "commit": "6ef00e15ee270c40131127755f025ae2801078e1",
+    "indexed_at": "2026-09-01T22:26:29Z",
     "project": "Users-gabriele.baldassarre-dev-override-hub",
-    "nodes": 1401,
-    "edges": 3045,
-    "original_size": 5308416,
-    "compressed_size": 780548,
+    "nodes": 1973,
+    "edges": 7231,
+    "original_size": 7077888,
+    "compressed_size": 642045,
     "compression_level": 3
 }

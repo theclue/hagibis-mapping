@@ -8,7 +8,7 @@ source_files:
   - "src/hid/parser.rs"
   - "src/hid/keycode.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Hub HID Protocol
@@ -253,9 +253,9 @@ a1 01  Collection (Application)
 25 01  Logical Max 1
 95 03  Report Count 3
 75 01  Report Size 1
-81 02  INPUT (Data,Var,Abs)  — 3 bit di dati
+81 02  INPUT (Data,Var,Abs)  — 3 data bits
 95 05  Report Count 5
-81 03  INPUT (Cnst,Var,Abs)  — 5 bit padding
+81 03  INPUT (Cnst,Var,Abs)  — 5 padding bits
 c0     End Collection
 ```
 
@@ -328,7 +328,7 @@ The bottom-left button is connected directly to the HID controller firmware and 
 
 ## Report Parsing
 
-The Rust implementation in `parser.rs` dispatches on report ID and buffer length to determine the report type:
+The [HID Report Layer](../modules/hid.md) implementation in `parser.rs` dispatches on report ID and buffer length to determine the report type:
 
 | Condition | Report Type | Fields Extracted |
 |-----------|-------------|------------------|

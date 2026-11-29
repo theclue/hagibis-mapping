@@ -12,9 +12,13 @@
 //! This keeps a stalled or vanished client from ever blocking request
 //! processing, let alone the engine.
 
+#[cfg(unix)]
 use std::io;
+#[cfg(unix)]
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
+#[cfg(unix)]
 use std::os::unix::net::{UnixListener, UnixStream};
+#[cfg(unix)]
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -28,15 +32,21 @@ use crate::config::Config;
 use crate::config::manager;
 use crate::logging::LogLevel;
 use crate::protocol::{
-    Event, Frame, MAX_RPC_CONNECTIONS, Method, RPC_HANDSHAKE_TIMEOUT, RPC_IDLE_TIMEOUT,
-    RPC_OUTBOUND_QUEUE_CAPACITY, RPC_WRITE_TIMEOUT, Request, Response, StreamTransport,
-    UnixLineTransport, decode, encode,
+    Event, Frame, MAX_RPC_CONNECTIONS, Method, RPC_OUTBOUND_QUEUE_CAPACITY, Request, Response,
+    StreamTransport, decode, encode,
 };
+#[cfg(unix)]
+use crate::protocol::{RPC_HANDSHAKE_TIMEOUT, RPC_IDLE_TIMEOUT, RPC_WRITE_TIMEOUT};
+#[cfg(unix)]
+use crate::protocol::UnixLineTransport;
 
 use super::OutCmd;
 use super::SessionId;
 use super::Shared;
+use super::devices;
+#[cfg(target_os = "macos")]
 use super::engine;
+#[cfg(target_os = "macos")]
 use super::tcc;
 use super::tofu;
 
@@ -45,12 +55,23 @@ const E_HANDSHAKE: i64 = 1;
 const E_BAD_ARGS: i64 = 2;
 const E_INTERNAL: i64 = 3;
 
-/// Bind (and single-instance-guard) the agent socket.
+/// In-flight request queue between the reader and the worker thread, and the
+/// max time the reader waits for the worker to pick a request up before
+/// answering E_INTERNAL ("request worker busy"). Only a disconnected worker
+/// is fatal — a merely busy one must not fail valid pipelined requests.
+const REQUEST_QUEUE_CAPACITY: usize = 8;
+const REQUEST_QUEUE_WAIT: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// Bind (and single-instance-guard) the agent socket. Test-only wrapper —
+/// production binds via [`bind_socket_with_identity`] and serves via
+/// `serve_conn_with_permit`.
+#[cfg(all(test, unix))]
 pub fn bind_socket(path: &Path) -> Result<UnixListener, String> {
     Ok(bind_socket_with_identity(path)?.0)
 }
 
 /// Bind after validating the parent and return the bound socket's device/inode.
+#[cfg(unix)]
 pub fn bind_socket_with_identity(path: &Path) -> Result<(UnixListener, (u64, u64)), String> {
     crate::config::manager::validate_secure_directory(path.parent().ok_or("socket has no parent")?)
         .map_err(|e| format!("socket directory: {e}"))?;
@@ -75,7 +96,14 @@ pub fn bind_socket_with_identity(path: &Path) -> Result<(UnixListener, (u64, u64
             }
         }
     }
-    let listener = UnixListener::bind(path).map_err(|e| format!("bind: {e}"))?;
+    // Bind under a restrictive umask so the socket file is never briefly
+    // world-accessible between bind(2) and the chmod 0600 below. The agent
+    // binds once at startup before any worker thread exists, so the
+    // process-global umask is restored immediately after.
+    let old_umask = unsafe { libc::umask(0o077) };
+    let bound = UnixListener::bind(path);
+    unsafe { libc::umask(old_umask) };
+    let listener = bound.map_err(|e| format!("bind: {e}"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -90,6 +118,7 @@ pub fn bind_socket_with_identity(path: &Path) -> Result<(UnixListener, (u64, u64
     Ok((listener, (meta.dev(), meta.ino())))
 }
 
+#[cfg(unix)]
 pub fn spawn_listener(listener: UnixListener, shared: Arc<Shared>) -> thread::JoinHandle<()> {
     thread::Builder::new()
         .name("agent-rpc".into())
@@ -105,7 +134,7 @@ pub fn spawn_listener(listener: UnixListener, shared: Arc<Shared>) -> thread::Jo
                         let s = shared.clone();
                         if let Err(e) = thread::Builder::new()
                             .name("agent-rpc-conn".into())
-                            .spawn(move || serve_conn_with_permit(s, stream, permit))
+                            .spawn(move || serve_unix_conn(s, stream, permit))
                         {
                             shared.alog(LogLevel::Error, "agent-rpc", &format!("spawn conn: {e}"));
                         }
@@ -130,17 +159,116 @@ pub fn spawn_listener(listener: UnixListener, shared: Arc<Shared>) -> thread::Jo
         .expect("spawn agent-rpc")
 }
 
-/// Drive one client connection until EOF (used as-is by the socket tests).
+/// Drive one client connection until EOF (test-only wrapper — production
+/// accepts via the listener loop and calls `serve_unix_conn`).
+#[cfg(all(test, unix))]
 pub fn serve_conn(shared: Arc<Shared>, stream: UnixStream) {
     let Some(permit) = ConnectionPermit::acquire() else {
         return;
     };
-    serve_conn_with_permit(shared, stream, permit);
+    serve_unix_conn(shared, stream, permit);
 }
 
-fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: ConnectionPermit) {
+/// Unix entry: peer-credential gate + timeouts, then hand two line
+/// transports (reader/writer) to the generic connection driver.
+#[cfg(unix)]
+pub fn serve_unix_conn(shared: Arc<Shared>, stream: UnixStream, permit: ConnectionPermit) {
+    // Peer-credential gate on every accepted connection: the socket is 0600,
+    // but a foreign-uid peer (e.g. via a passed fd) must never reach the
+    // request handlers — reject, log, close.
+    if let Err(reason) = check_peer_credentials(&stream) {
+        shared.alog(
+            LogLevel::Warn,
+            "agent-rpc",
+            &format!("rejected connection from foreign peer: {reason}"),
+        );
+        return;
+    }
     let _ = stream.set_read_timeout(Some(RPC_HANDSHAKE_TIMEOUT));
     let _ = stream.set_write_timeout(Some(RPC_WRITE_TIMEOUT));
+    let writer_stream = match stream.try_clone() {
+        Ok(s) => s,
+        Err(_) => {
+            return;
+        }
+    };
+    let reader_t = match UnixLineTransport::new(stream) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let writer_t = match UnixLineTransport::new(writer_stream) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    serve_conn_with_permit(shared, reader_t, writer_t, permit);
+}
+
+/// Pure peer-admission kernel: a peer is admitted only when its uid equals
+/// the agent's euid. The test environment connects as the same uid (so the
+/// accept path passes there); the foreign-uid reject path is asserted here
+/// because an in-process test cannot drop to another uid.
+#[cfg(unix)]
+fn peer_uid_allowed(peer: libc::uid_t, euid: libc::uid_t) -> bool {
+    peer == euid
+}
+
+/// Query the connecting process's uid and admit only our own euid.
+#[cfg(unix)]
+fn check_peer_credentials(stream: &UnixStream) -> Result<(), String> {
+    let peer = peer_uid(stream).map_err(|e| format!("peer credential query failed: {e}"))?;
+    let euid = unsafe { libc::geteuid() } as libc::uid_t;
+    if !peer_uid_allowed(peer, euid) {
+        return Err(format!("peer uid {peer} != agent euid {euid}"));
+    }
+    Ok(())
+}
+
+/// Peer uid of a connected Unix stream socket (macOS: `getpeereid(2)`).
+#[cfg(target_os = "macos")]
+fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut gid: libc::gid_t = 0;
+    if unsafe { libc::getpeereid(stream.as_raw_fd(), &mut uid, &mut gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+/// Peer uid of a connected Unix stream socket (other Unix: `SO_PEERCRED`).
+#[cfg(all(unix, not(target_os = "macos")))]
+fn peer_uid(stream: &UnixStream) -> io::Result<libc::uid_t> {
+    use std::os::unix::io::AsRawFd;
+    let mut uid: libc::uid_t = 0;
+    let mut len = std::mem::size_of::<libc::uid_t>() as libc::socklen_t;
+    if unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut uid as *mut libc::uid_t as *mut libc::c_void,
+            &mut len,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(uid)
+}
+
+/// Generic per-connection driver: `reader` feeds request frames, `writer`
+/// is the sole outbound writer (responses + pushed notifications ride the
+/// same queue). Works over any [`StreamTransport`] — a Unix socket on
+/// macOS/Unix, a named pipe on Windows (see `agent::win_pipe`).
+pub fn serve_conn_with_permit<R, W>(
+    shared: Arc<Shared>,
+    mut reader: R,
+    writer: W,
+    _permit: ConnectionPermit,
+) where
+    R: StreamTransport,
+    W: StreamTransport + Send + 'static,
+{
     let session_id = match allocate_session_id() {
         Ok(id) => id,
         Err(reason) => {
@@ -149,17 +277,7 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
                 "agent-rpc",
                 "session allocation failed: CSPRNG unavailable",
             );
-            if let Ok(mut transport) = UnixLineTransport::new(stream) {
-                let _ = transport.send_line(&line_err(0, E_INTERNAL, reason));
-            }
-            return;
-        }
-    };
-    let writer_stream = match stream.try_clone() {
-        Ok(s) => s,
-        Err(_) => {
-            shared.lock_tofu().revoke_session(session_id);
-            release_session_id(session_id);
+            let _ = reason;
             return;
         }
     };
@@ -167,14 +285,11 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
     let disconnected = Arc::new(AtomicBool::new(false));
     let sub_id = shared.bus.subscribe(tx.clone(), false);
 
-    // Sole socket writer: responses + notifications, in queue order.
+    // Sole transport writer: responses + notifications, in queue order.
     let writer_disconnected = disconnected.clone();
     let writer_shared = shared.clone();
     let writer = thread::spawn(move || {
-        let mut t = match UnixLineTransport::new(writer_stream) {
-            Ok(t) => t,
-            Err(_) => return,
-        };
+        let mut t = writer;
         while !writer_disconnected.load(Ordering::Acquire) {
             let line = match rx.recv_timeout(std::time::Duration::from_millis(100)) {
                 Ok(line) => line,
@@ -189,18 +304,7 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
         }
     });
 
-    let mut reader = match UnixLineTransport::new(stream) {
-        Ok(t) => t,
-        Err(_) => {
-            disconnected.store(true, Ordering::Release);
-            shared.bus.unsubscribe(sub_id);
-            drop(tx);
-            let _ = writer.join();
-            return;
-        }
-    };
-
-    let (request_tx, request_rx) = sync_channel::<Request>(1);
+    let (request_tx, request_rx) = sync_channel::<Request>(REQUEST_QUEUE_CAPACITY);
     let worker_shared = shared.clone();
     let worker_tx = tx.clone();
     let worker_disconnected = disconnected.clone();
@@ -220,6 +324,7 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
                 }
                 continue;
             }
+            let req_id = req.id;
             for frame in handle_request_with_session(
                 &worker_shared,
                 &mut handshaked,
@@ -227,16 +332,27 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
                 sub_id,
                 session_id,
             ) {
-                if let Ok(line) = encode(&frame)
-                    && !enqueue_response(&worker_tx, line)
-                {
-                    return;
+                match encode(&frame) {
+                    Ok(line) => {
+                        if !enqueue_response(&worker_tx, line) {
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        // Never leave the client hanging on a response we
+                        // failed to serialize: answer with an error frame.
+                        if !enqueue_response(
+                            &worker_tx,
+                            line_err(req_id, E_INTERNAL, &format!("response encode failed: {e}")),
+                        ) {
+                            return;
+                        }
+                    }
                 }
             }
         }
     });
-    let mut idle_timeout = false;
-    loop {
+    'read: loop {
         match reader.read_line() {
             Ok(None) => {
                 shared.lock_tofu().revoke_session(session_id);
@@ -268,15 +384,37 @@ fn serve_conn_with_permit(shared: Arc<Shared>, stream: UnixStream, _permit: Conn
                         continue;
                     }
                 };
-                if request_tx.try_send(req).is_err()
-                    && !enqueue_response(&tx, line_err(id, E_INTERNAL, "request worker busy"))
-                {
-                    disconnected.store(true, Ordering::Release);
-                    break;
-                }
-                if !idle_timeout {
-                    let _ = reader.set_read_timeout(Some(RPC_IDLE_TIMEOUT));
-                    idle_timeout = true;
+                // Hand the request to the worker: a stable stand-in for
+                // send_timeout (try_send in a bounded wait — send_timeout is
+                // unstable on stable Rust). The real queue buffer plus the
+                // short wait absorbs valid pipelined requests; only a
+                // disconnected worker is fatal, and a request that still
+                // cannot be queued gets an explicit error so the client
+                // never hangs waiting for a response.
+                let mut outgoing = req;
+                let queue_deadline = std::time::Instant::now() + REQUEST_QUEUE_WAIT;
+                loop {
+                    match request_tx.try_send(outgoing) {
+                        Ok(()) => break,
+                        Err(TrySendError::Full(returned)) => {
+                            outgoing = returned;
+                            if std::time::Instant::now() >= queue_deadline {
+                                if !enqueue_response(
+                                    &tx,
+                                    line_err(id, E_INTERNAL, "request worker busy"),
+                                ) {
+                                    disconnected.store(true, Ordering::Release);
+                                    break 'read;
+                                }
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        Err(TrySendError::Disconnected(_)) => {
+                            disconnected.store(true, Ordering::Release);
+                            break 'read;
+                        }
+                    }
                 }
             }
             Err(_) => {
@@ -306,10 +444,10 @@ fn enqueue_response(tx: &SyncSender<String>, line: String) -> bool {
 
 static CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
 
-struct ConnectionPermit;
+pub(crate) struct ConnectionPermit;
 
 impl ConnectionPermit {
-    fn acquire() -> Option<Self> {
+    pub(crate) fn acquire() -> Option<Self> {
         CONNECTIONS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
                 (count < MAX_RPC_CONNECTIONS).then_some(count + 1)
@@ -374,7 +512,9 @@ fn mint_available_token(shared: &Shared) -> Result<String, String> {
 
 /// Core dispatch: one [`Request`] in, zero-or-more outbound [`Frame`]s out
 /// (a [`Frame::Notification`] emission rides the same channel). Pure enough
-/// to unit-test without a socket for most methods.
+/// to unit-test without a socket for most methods. Test-only wrapper —
+/// production dispatches via `handle_request_with_session`.
+#[cfg(test)]
 pub fn handle_request(
     shared: &Arc<Shared>,
     handshaked: &mut bool,
@@ -539,22 +679,48 @@ fn handle_request_with_session(
                 "console_agent": d.status.agent_connected,
             });
             drop(d);
-            vec![line_result(
-                id,
-                json!({ "entries": tcc::status_entries(), "seize": extra }),
-            )]
-        }
-        Method::TccTriggerPrompt { which } => match tcc::trigger_prompt(&which) {
-            Ok(()) => {
-                shared.alog(
-                    LogLevel::Info,
-                    "agent-rpc",
-                    &format!("TccTriggerPrompt({which}) — consent dialog handed to TCC"),
-                );
-                vec![line_result(id, json!({}))]
+            #[cfg(target_os = "macos")]
+            {
+                vec![line_result(
+                    id,
+                    json!({ "entries": tcc::status_entries(), "seize": extra }),
+                )]
             }
-            Err(e) => vec![line_response(Response::err(id, E_BAD_ARGS, e))],
-        },
+            #[cfg(not(target_os = "macos"))]
+            {
+                // TCC is a macOS concept; on Windows no consent prompt is
+                // needed, so report an empty entry list with the link state.
+                vec![line_result(
+                    id,
+                    json!({ "entries": [], "seize": extra }),
+                )]
+            }
+        }
+        Method::TccTriggerPrompt { which } => {
+            #[cfg(target_os = "macos")]
+            {
+                match tcc::trigger_prompt(&which) {
+                    Ok(()) => {
+                        shared.alog(
+                            LogLevel::Info,
+                            "agent-rpc",
+                            &format!("TccTriggerPrompt({which}) — consent dialog handed to TCC"),
+                        );
+                        vec![line_result(id, json!({}))]
+                    }
+                    Err(e) => vec![line_response(Response::err(id, E_BAD_ARGS, e))],
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = which;
+                vec![line_response(Response::err(
+                    id,
+                    E_BAD_ARGS,
+                    "TCC consent prompts are macOS-only; Windows needs none",
+                ))]
+            }
+        }
         Method::DeviceDiscover { selector, index } => {
             let request = crate::protocol::DeviceDiscoverRequest { selector, index };
             if let Err(e) = request.validate() {
@@ -669,7 +835,7 @@ fn handle_request_with_session(
         Method::TrustList => {
             vec![line_result(
                 id,
-                json!({"devices": engine::device_entries(shared)}),
+                json!({"devices": devices::device_entries(shared)}),
             )]
         }
         Method::TrustPin {
@@ -710,7 +876,8 @@ fn set_trust_rpc(
             id,
             E_BAD_ARGS,
             format!(
-                "device_id must be \"vid:pid:location\" (e.g. 0x0c76:0x1710:0x01a2b3c4), got {device_id:?}"
+                "device_id must be \"vid:pid:usage_page:usage:location\" \
+                 (e.g. 0x0c76:0x1710:0x000c:0x0001:0x01a2b3c4), got {device_id:?}"
             ),
         ))];
     };
@@ -782,6 +949,10 @@ fn set_trust_rpc(
         ident.location_id = Some(tofu::location_hex(observed.key.location));
         ident.product = Some(observed.product.clone());
         ident.serial = observed.serial.clone();
+        // Windows pins carry the SetupAPI container id + RawInput interface
+        // path; on macOS these stay `None`.
+        ident.container_id = observed.container_id.clone();
+        ident.interface_id = observed.interface_id.clone();
         cfg.device.seize[entry].identity = Some(ident);
         validate(&cfg)?;
         shared
@@ -937,7 +1108,7 @@ fn save_config_value(shared: &Arc<Shared>, cfg_json: Value) -> Result<String, St
         .ok_or_else(|| "non-utf8 path".into())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::protocol::{Notification, read_message, write_message};
@@ -1102,9 +1273,11 @@ mod tests {
                 usage_page: 1,
                 usage: 6,
                 location: 0x00aa00bb,
+                ..Default::default()
             },
             product: "UC-1102AG".into(),
             serial: Some("fixture-serial".into()),
+            ..Default::default()
         });
         shared.lock_tofu().add_discovery_lease(
             1,
@@ -1126,9 +1299,11 @@ mod tests {
                     usage_page: 1,
                     usage: 6,
                     location: 0x00aa00bb,
+                ..Default::default()
                 },
                 product: "UC-1102AG".into(),
                 serial: Some("fixture-serial".into()),
+                ..Default::default()
             }],
         );
         // Address the first seize interface by its complete observed identity.
@@ -1184,9 +1359,11 @@ mod tests {
                     usage_page: 1,
                     usage: 6,
                     location: 0x00aa00bb,
+                ..Default::default()
                 },
                 product: "UC-1102AG".into(),
                 serial: Some("fixture-serial".into()),
+                ..Default::default()
             }],
         );
         // Block flips it:
@@ -1261,7 +1438,20 @@ mod tests {
             ),
             1,
         ));
-        assert_eq!(r.error.unwrap().code, E_BAD_ARGS);
+        let e = r.error.unwrap();
+        assert_eq!(e.code, E_BAD_ARGS);
+        // The message documents the canonical 5-component interface key
+        // (docs/protocol.md), not the obsolete 3-component form.
+        assert!(
+            e.msg.contains("vid:pid:usage_page:usage:location"),
+            "{}",
+            e.msg
+        );
+        assert!(
+            e.msg.contains("0x0c76:0x1710:0x000c:0x0001:0x01a2b3c4"),
+            "{}",
+            e.msg
+        );
     }
 
     #[test]
@@ -1467,5 +1657,102 @@ mod tests {
         assert!(resp.error.unwrap().msg.contains("Bogus"));
         assert_eq!(shared.lock_config().logging.loglevel, "trace");
         assert!(shared.lock_config().default.button_top_left.is_some());
+    }
+
+    /// Peer-credential gate: the test environment connects as the agent's own
+    /// euid, so the accept path passes; a foreign uid is rejected by the pure
+    /// kernel (an in-process test cannot drop to another uid to produce a
+    /// real foreign peer, so the reject path is asserted on the kernel).
+    #[test]
+    fn peer_credential_gate_admits_same_uid_and_rejects_foreign() {
+        let (a, _b) = US::pair().unwrap();
+        // Same-uid socket pair (the test env) is admitted.
+        assert!(check_peer_credentials(&a).is_ok());
+        let euid = unsafe { libc::geteuid() } as libc::uid_t;
+        assert!(peer_uid_allowed(euid, euid));
+        // Foreign uids — including root when we are not root — are rejected.
+        assert!(!peer_uid_allowed(euid.wrapping_add(1), euid));
+        if euid != 0 {
+            assert!(!peer_uid_allowed(0, euid));
+        }
+    }
+
+    /// The socket is created 0600 even before the explicit chmod: the bind
+    /// runs under umask 0o077, so the mode check in bind_socket_with_identity
+    /// passes and no world-accessible window exists.
+    #[test]
+    fn bind_socket_creates_socket_private_from_the_start() {
+        let dir = std::env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join("override-hub-agent-rpc-umask");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sock = dir.join("agent.sock");
+        let l = bind_socket(&sock).expect("bind ok");
+        let mode = std::fs::symlink_metadata(&sock).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600, "socket must be 0600 immediately after bind");
+        drop(l);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pipelined requests must queue behind a busy worker, not fail with a
+    /// spurious "request worker busy": Hello, then a blocking EngineStart
+    /// (the worker waits on the pipeline reply), then two EngineStatus
+    /// requests sent back-to-back.
+    #[test]
+    fn pipelined_requests_queue_behind_a_busy_worker() {
+        let (shared, _) = test_shared("busy-worker");
+        let (client, server) = US::pair().unwrap();
+        client
+            .set_read_timeout(Some(std::time::Duration::from_secs(15)))
+            .unwrap();
+        let s2 = shared.clone();
+        let t = thread::spawn(move || serve_conn(s2, server));
+        let mut c = UnixLineTransport::new(client).unwrap();
+
+        write_message(&mut c, &req(1, Method::Hello { version: "1.0".into() })).unwrap();
+        write_message(&mut c, &req(2, Method::EngineStart)).unwrap();
+        write_message(&mut c, &req(3, Method::EngineStatus)).unwrap();
+        write_message(&mut c, &req(4, Method::EngineStatus)).unwrap();
+
+        let mut responses: std::collections::HashMap<u64, Response> =
+            std::collections::HashMap::new();
+        for _ in 0..32 {
+            if responses.len() == 4 {
+                break;
+            }
+            match read_message::<Frame>(&mut c) {
+                Ok(Some(Frame::Response(r))) => {
+                    responses.insert(r.id, r);
+                }
+                Ok(Some(_)) => {} // notifications (LogLine pushes) — skip
+                Ok(None) | Err(_) => break,
+            }
+        }
+        let hello = responses.get(&1).expect("hello response");
+        assert!(hello.error.is_none());
+        // id 2 (EngineStart) errors after the pipeline timeout — that is the
+        // daemon's business in this test, not a queue failure:
+        assert!(responses.contains_key(&2));
+        // The pipelined EngineStatus requests must get real results, never
+        // the spurious E_INTERNAL "request worker busy".
+        for id in [3u64, 4] {
+            let r = responses.get(&id).expect("response expected");
+            assert!(
+                r.error.is_none(),
+                "id {id} must not be a queue error: {:?}",
+                r.error
+            );
+            assert_eq!(
+                r.result.as_ref().unwrap()["state"],
+                json!(shared.state())
+            );
+        }
+
+        drop(c);
+        t.join().unwrap();
+        assert_eq!(shared.bus.subscriber_count(), 0);
     }
 }

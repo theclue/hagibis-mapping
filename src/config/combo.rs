@@ -26,16 +26,14 @@ pub struct ParsedCombo {
 ///     `F16`, `F17`, `F18`, `F19`
 pub fn parse_combo(binding: &str) -> Option<ParsedCombo> {
     let mut modifiers = 0u8;
-    let parts: Vec<&str> = binding.split('+').map(|s| s.trim()).collect();
+    let mut parts = binding.split('+').map(|s| s.trim());
 
-    if parts.is_empty() {
-        return None;
-    }
-
-    let key_part = parts.last()?;
+    // `split` always yields at least one element, so the last token (the key)
+    // is always present.
+    let key_part = parts.next_back().unwrap_or("");
 
     // Everything except the last part is a modifier
-    for &mod_str in &parts[..parts.len() - 1] {
+    for mod_str in parts {
         match mod_str.to_lowercase().as_str() {
             "ctrl" | "control" => modifiers |= 1,
             "shift" => modifiers |= 2,

@@ -1,313 +1,194 @@
 ---
-title: Configuration File Reference
-category: config
+title: "Configuration File Reference"
+description: "TOML schema, defaults, validation, device trust, and discovery workflow"
+category: "config"
 source_files:
-  - src/config/types.rs
-  - src/config/defaults.rs
-  - src/config/manager.rs
-  - src/config/combo.rs
-created: 2026-06-25
-last_updated: 2026-06-25
+  - "src/config/types.rs"
+  - "src/config/defaults.rs"
+  - "src/config/manager.rs"
+  - "src/agent/tofu.rs"
+  - "src/agent/rpc.rs"
+  - "src/agent/engine.rs"
+  - "src/cli.rs"
+created: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Configuration File Reference
 
-The `config.toml` file is the primary way to configure override-hub. It is managed by the [configuration system](../modules/config.md) and controls which USB HID devices are seized, what each hub button and knob does by default, optional per-application overrides, and logging behaviour.
+`config.toml` defines trusted HID interfaces, default control mappings, per-application profiles, logging, and destructive-event policy. The [config module](../modules/config.md) parses, migrates, validates, and saves it.
 
-## File Location
-
-The config file is auto-created on startup if it does not exist, using the documented defaults with inline comments. The path depends on the platform:
-
-| Platform | Config directory | Log directory |
-|----------|------------------|---------------|
-| macOS | `~/Library/Application Support/override-hub/config.toml` | `~/Library/Logs/override-hub/hagibis.log` |
-| Windows | `%APPDATA%\override-hub\config.toml` | `%LOCALAPPDATA%\override-hub\logs\hagibis.log` |
-
-The application creates the directory and writes the default `config.toml` on first run. Subsequent runs read the file; parse errors cause a fallback to built-in defaults (the file is not overwritten).
-
-## [Security](../concepts/config-security.md)
-
-The engine runs with elevated privileges (required for HID device access and key injection). The config file is therefore security-sensitive:
-
-- **Permission check (Unix):** On load, the file is rejected if it is group-writable or world-writable (mode bits `0o022`). If rejected, the application falls back to built-in defaults and prints an error message instructing the user to run `chmod 600 config.toml`.
-- **O_NOFOLLOW (Unix):** Both reads and writes use `O_NOFOLLOW`, preventing a symlink at the config path from redirecting I/O to an arbitrary file.
-- **fd-based check:** The permission check runs on an open file descriptor (`fstat`), and the file content is read from the same descriptor — there is no TOCTOU (time-of-check/time-of-use) window.
-- **fchmod:** When writing the default file, permissions are set to `0o600` via `fchmod` on the open fd (no path-based race).
-
-## Top-Level Structure
+## Top-Level Schema
 
 ```toml
+schema_version = 2
+allow_destructive = false
+
 [device]
-# Device seizing rules (whitelist)
+# [[device.seize]] entries
 
 [default]
-# Default button and knob mappings
+# control mappings
 
 [[profiles]]
-# Per-application overrides (optional, repeatable)
+# optional application overrides
 
 [logging]
-# Logging configuration
+loglevel = "debug"
 ```
 
-## The `[device]` Section
+| Field | Required | Default | Meaning |
+|---|---:|---|---|
+| `schema_version` | No | Legacy input defaults to `0`; production defaults emit `2` | On-disk schema version. Current files should specify `2`. |
+| `allow_destructive` | No | `false` | Permits bindings for Sleep (`11`), Restart (`12`), and Shutdown (`13`). Such bindings are rejected by RPC validation while this is false. |
+| `device` | No | Empty seize list in `Config::default` | HID selector whitelist. The generated production file contains three pending selectors. |
+| `default` | Yes | No mappings when deserialized from an empty table | Fallback mappings. The generated production file supplies all eight controls. |
+| `profiles` | No | `[]` | Ordered per-application overrides. |
+| `logging.loglevel` | No | `"info"` at the type level | Runtime log level. The generated production file explicitly uses `"debug"`. |
 
-Identifies which USB HID devices and interfaces the application should seize. This is a whitelist — only devices matching at least one `[[device.seize]]` entry are ever touched.
+## Device Selectors and Identity
 
-### `[[device.seize]]` entries
+Each `[[device.seize]]` selector has these fields:
 
-Each entry is a `DeviceMatch` struct. Multiple entries use **OR** logic — if any entry matches, the interface is seized. Fields within a single entry are **AND**ed (all must match).
+| Field | Type | Required | Matching rule |
+|---|---|---:|---|
+| `vendor_id` | Hex string | Yes | Parsed as a `u16`; `0x`/`0X` is optional and surrounding whitespace is ignored. |
+| `product_id` | Hex string | Yes | Same parsing as `vendor_id`. |
+| `usage_page` | `u16` | No in TOML | Selector component. Discovery and macOS runtime seizure require an explicit value. |
+| `usage` | `u16` | No in TOML | Selector component. Discovery and macOS runtime seizure require an explicit value. |
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `vendor_id` | String (hex) | USB Vendor ID, e.g. `"0x05AC"`. The `0x` prefix is optional. |
-| `product_id` | String (hex) | USB Product ID, e.g. `"0x029C"`. The `0x` prefix is optional. |
-| `usage_page` | u16 (optional) | HID Usage Page to match. Omit to match any usage page. |
-| `usage` | u16 (optional) | HID Usage to match. Omit to match any usage. |
+Selectors are ORed; fields within one selector are ANDed. Runtime frame matching is exact across VID, PID, usage page, and usage. Omitting either usage field therefore does not produce a runtime-seizable entry.
 
-**Default configuration** seizes three interfaces:
+The nested `[device.seize.identity]` table contains:
 
-1. **Hub Interface 0** (keyboard combos): `vendor_id = "0x05AC"`, `product_id = "0x029C"`, `usage_page = 1` (Generic Desktop), `usage = 6` (Keyboard).
-2. **Hub Interface 1** (knob rotate + click): `vendor_id = "0x05AC"`, `product_id = "0x029C"`, `usage_page = 12` (Consumer), `usage = 1` (Consumer Control).
-3. **Audio chip** (Play/Pause): `vendor_id = "0x0C76"`, `product_id = "0x1710"`, `usage_page = 12` (Consumer), `usage = 1` (Consumer Control).
+| Field | Required for `pinned` | Meaning |
+|---|---:|---|
+| `location_id` | Yes | Non-zero USB location, as hexadecimal (`"0x…"`) or decimal. |
+| `product` | Yes | Exact HID product string. |
+| `serial` | No | Exact USB serial string when present. |
+| `trust` | Yes | Case-insensitive `pinned`, `pending`, `legacy`, or `blocked`; omitted trust defaults to `pending`. |
 
-## The `[default]` Section
+### Trust Meanings
 
-Defines the fallback mapping for every button and knob on the hub. These apply whenever no per-app profile matches the currently focused application. All eight fields are present in the default config.
+- `pending`: observation-only and fail-closed. It never injects input and must be explicitly pinned or blocked through discovery.
+- `pinned`: eligible for seizure only when the selector and all recorded identity pins match. Location and product are mandatory; a configured serial must also match. Unknown/zero location, product mismatch, or serial mismatch rejects the interface.
+- `blocked`: never seized, even when its selector matches.
+- `legacy`: accepted only as an old input value. Migration changes it to `pending`; it is also observation-only if evaluated before migration.
 
-| Field | Purpose | Default |
-|-------|---------|---------|
-| `button_top_left` | Tap top-left button | `Shift+Cmd+N` (macOS screenshot) |
-| `button_top_left_hold` | Hold top-left button | `Cmd+T` (new tab) |
-| `button_bottom_right` | Tap bottom-right button | `Shift+Cmd+4` (macOS area screenshot) |
-| `button_bottom_right_hold` | Hold bottom-right button | `Shift+Cmd+3` (macOS full screenshot) |
-| `knob_cw` | Rotate knob clockwise | Vol+ (MediaKey `key_type = 0`) |
-| `knob_ccw` | Rotate knob counter-clockwise | Vol- (MediaKey `key_type = 1`) |
-| `knob_click` | Press knob | Mute (MediaKey `key_type = 7`) |
-| `play_pause` | Dedicated play/pause (audio chip) | Play/Pause (MediaKey `key_type = 16`) |
+There is no automatic pinning. Only complete `pinned` entries are forwarded into the macOS seizure set. `pending`, `legacy`, `blocked`, malformed, partial, or zero-location entries do not enter runtime seizure. Windows configuration ownership and mapping runtime are future-only; the shipped Windows agent and daemon runtime are disabled.
 
-Each field is a TOML table containing a `type` discriminator and type-specific fields. See TargetEvent variants below.
+### Generated Device Defaults
 
-### Example `[default]` section
+The generated file contains three `pending` entries:
+
+| VID:PID | Usage page:usage | Initial identity |
+|---|---|---|
+| `05AC:029C` | `1:6` keyboard | No pins |
+| `05AC:029C` | `12:1` consumer control | No pins |
+| `0C76:1710` | `12:1` consumer control | `product = "UC-1102AG"` |
+
+Minimal pending entry from the generated configuration:
 
 ```toml
-[default]
+schema_version = 2
 
+[[device.seize]]
+vendor_id = "0x0C76"
+product_id = "0x1710"
+usage_page = 12
+usage = 1
+
+[device.seize.identity]
+trust = "pending"
+product = "UC-1102AG"
+
+[default]
+```
+
+A valid pinned entry has a non-zero location and non-empty product; serial is optional:
+
+```toml
+schema_version = 2
+
+[[device.seize]]
+vendor_id = "0x05AC"
+product_id = "0x029C"
+usage_page = 1
+usage = 6
+
+[device.seize.identity]
+location_id = "0x14100000"
+product = "HAGIBIS Hub"
+serial = "AB12CD34"
+trust = "pinned"
+
+[default]
+```
+
+## Validation Rules
+
+Saving validates the structural device rules below; agent RPC saves additionally validate bindings and destructive events.
+
+- `schema_version` must equal `2` after migration.
+- VID and PID must each parse as hexadecimal `u16` values.
+- A pinned location must parse as `u64` and be non-zero.
+- A pinned product must be non-blank and at most 256 bytes.
+- A pinned serial is optional, but when present must be non-blank and at most 256 bytes.
+- A pinned entry missing any mandatory pin is rejected as incomplete.
+- Keyboard bindings must be empty or parse successfully according to [keyboard binding syntax](../modules/config-combo.md).
+- Sleep, Restart, and Shutdown bindings require `allow_destructive = true`; Eject and Brightness are not classified as destructive.
+
+Duplicate and overlap detection canonicalizes VID/PID first, so prefixed and unprefixed spellings are equivalent. Two entries conflict when VID and PID match and both usage dimensions overlap. Equal values overlap, and an omitted usage field is a wildcard for validation. For example, `(usage_page=1, usage omitted)` conflicts with `(usage_page omitted, usage=6)` for the same VID/PID. Keep every selector disjoint and explicit.
+
+## Discovery and Pinning
+
+Discovery is deliberately non-seizing: the engine must be stopped and the daemon must report seizure inactive. The selected config entry must be `pending` and must have an exact VID/PID/usage-page/usage selector.
+
+Use the [CLI](../modules/cli.md) one-shot workflow:
+
+```text
+override-hub discover --config-index 0
+override-hub discover --config-index 0 --pin --identity-index 0
+override-hub discover --config-index 0 --block --identity-index 0
+```
+
+The CLI reads the selector at the zero-based config index, stops and releases the engine if necessary, discovers identities, and optionally commits one selected identity. Pinning records the observed non-zero location, exact product, optional serial, and `trust = "pinned"`; blocking records the same observed identity with `trust = "blocked"`. If the engine was previously running, the combined pin/block command starts it again after the commit.
+
+Discovery returns a short-lived random lease token bound to the exact selector, config entry, daemon generation, observed identity, and RPC session. Trust must be committed on that same connection/session. Therefore, use `--pin` or `--block` in the same CLI invocation; a token printed by discover-only cannot be reused by a later CLI process after its session closes. See the [IPC protocol](../api/ipc-protocol.md) for the underlying `DeviceDiscover`, `TrustPin`, and `TrustBlock` calls.
+
+## Control Mappings
+
+The generated `[default]` table supplies all controls:
+
+| Control | Generated event |
+|---|---|
+| `button_top_left` | Keyboard `Shift+Cmd+N` |
+| `button_top_left_hold` | Keyboard `Cmd+T` |
+| `button_bottom_right` | Keyboard `Shift+Cmd+4` |
+| `button_bottom_right_hold` | Keyboard `Shift+Cmd+3` |
+| `play_pause` | Media key `16` |
+| `knob_cw` | Media key `0` |
+| `knob_ccw` | Media key `1` |
+| `knob_click` | Media key `7` |
+
+Mappings use a `type` discriminator:
+
+```toml
 [default.button_top_left]
 type = "Keyboard"
 binding = "Shift+Cmd+N"
-
-[default.button_top_left_hold]
-type = "Keyboard"
-binding = "Cmd+T"
-
-[default.button_bottom_right]
-type = "Keyboard"
-binding = "Shift+Cmd+4"
-
-[default.button_bottom_right_hold]
-type = "Keyboard"
-binding = "Shift+Cmd+3"
-
-[default.play_pause]
-type = "MediaKey"
-key_type = 16
+label = "Screenshot" # optional
 
 [default.knob_cw]
 type = "MediaKey"
 key_type = 0
-
-[default.knob_ccw]
-type = "MediaKey"
-key_type = 1
-
-[default.knob_click]
-type = "MediaKey"
-key_type = 7
 ```
 
-## TargetEvent Variants
+Supported variants are `Keyboard { binding, label? }`, `MediaKey { key_type, label? }`, `SystemEvent { subtype, data, label? }`, `MouseMove { dx, dy, label? }`, `MouseClick { button, x?, y?, label? }`, and `MouseScroll { dx, dy, label? }`. Empty labels fall back to the binding or the event's built-in label.
 
-Every button mapping is a `TargetEvent` — a tagged enum serialized with `#[serde(tag = "type")]`. The `type` field is always a string discriminator; additional fields depend on the variant.
+## Profiles and Logging
 
-### `Keyboard`
-
-Simulates a keyboard shortcut.
-
-```toml
-type = "Keyboard"
-binding = "Ctrl+Shift+Q"
-label = "Quit"     # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `binding` | String | Yes | Key combo string. See [Keyboard Binding Syntax](../modules/config-combo.md). |
-| `label` | String | No | Human-readable label for display in GUI/TUI. Falls back to `binding` if empty. |
-
-**Modifier names** (case-insensitive):
-- `Ctrl` / `Control` — Control modifier
-- `Shift` — Shift modifier
-- `Alt` / `Option` — Alt/Option modifier
-- `Cmd` / `Command` / `Super` / `Meta` / `Win` — Command/Super modifier
-
-**Supported keys** (case-insensitive):
-- Single letters: `A`–`Z`
-- Digits: `0`–`9`
-- Function keys: `F1`–`F15`
-- Named keys: `Space`, `Enter`, `Escape`, `Backspace`, `Tab`, `Delete`, `Home`, `End`, `PageUp`, `PageDown`, `ArrowLeft`, `ArrowRight`, `ArrowUp`, `ArrowDown`
-- Aliases: `Return` (same as `Enter`), `Esc` (same as `Escape`), `Del` (same as `Delete`), `Left`/`Right`/`Up`/`Down` (same as arrow keys)
-
-Whitespace around `+` separators is allowed: `"Ctrl + Shift + N"` parses identically to `"Ctrl+Shift+N"`.
-
-### `MediaKey`
-
-Sends a system media key event (shows OSD on macOS, no visual feedback on Windows).
-
-```toml
-type = "MediaKey"
-key_type = 16       # Play/Pause
-label = "Play/Pause" # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `key_type` | u8 | Yes | NX_KEYTYPE constant (see table below) |
-| `label` | String | No | Human-readable label. Falls back to a known name if empty. |
-
-**Common `key_type` values:**
-
-| Value | Label | Description |
-|-------|-------|-------------|
-| `0` | Vol+ | Sound Up |
-| `1` | Vol- | Sound Down |
-| `2` | Brightness+ | Brightness Up |
-| `3` | Brightness- | Brightness Down |
-| `4` | Caps Lock | Caps Lock |
-| `5` | Help | Help |
-| `6` | Power | Power key |
-| `7` | Mute | Sound Mute |
-| `11` | Contrast+ | Display Contrast Up |
-| `12` | Contrast- | Display Contrast Down |
-| `13` | Launch Panel | Launch Panel |
-| `14` | Eject | Eject |
-| `15` | Video Mirror | Video Mirror Toggle |
-| `16` | Play/Pause | Play / Pause |
-| `17` | Next | Next Track |
-| `18` | Previous | Previous Track |
-| `19` | Fast | Fast Forward |
-| `20` | Rewind | Rewind |
-| `21` | Illum+ | Keyboard Illumination Up |
-| `22` | Illum- | Keyboard Illumination Down |
-| `23` | Illum Toggle | Keyboard Illumination Toggle |
-
-### `SystemEvent`
-
-Sends a system-level power or display event.
-
-```toml
-type = "SystemEvent"
-subtype = 11       # Sleep
-data = 0           # data parameter (used by Brightness)
-label = "Sleep"    # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `subtype` | u16 | Yes | NX_SUBTYPE constant |
-| `data` | i32 | Yes | Additional data (used by Brightness: `data=2` up, `data=3` down) |
-| `label` | String | No | Human-readable label. Falls back to a known name if empty. |
-
-**Common `subtype` values:**
-
-| Value | Label | Description |
-|-------|-------|-------------|
-| `1` | Power Key | Power button press |
-| `10` | Eject | Eject media |
-| `11` | Sleep | Sleep system |
-| `12` | Restart | Restart system |
-| `13` | Shutdown | Shut down system |
-| `53` | Brightness | Display brightness. `data=2` increases, `data=3` decreases. |
-
-### `MouseMove`
-
-Moves the mouse cursor relative to its current position.
-
-```toml
-type = "MouseMove"
-dx = 10.0
-dy = -5.0
-label = "Mouse"    # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `dx` | f64 | Yes | Horizontal delta in device-specific units |
-| `dy` | f64 | Yes | Vertical delta in device-specific units |
-| `label` | String | No | Human-readable label. Falls back to `"Mouse"` if empty. |
-
-### `MouseClick`
-
-Simulates a mouse button click at an optional absolute screen position.
-
-```toml
-type = "MouseClick"
-button = 1         # left click
-x = 200.0          # optional absolute X
-y = 300.0          # optional absolute Y
-label = "Click"    # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `button` | u8 | Yes | Button identifier: `1` = left, `2` = right, `3` = middle |
-| `x` | f64 | No | Optional absolute screen X coordinate |
-| `y` | f64 | No | Optional absolute screen Y coordinate |
-| `label` | String | No | Human-readable label. Falls back to `"Mouse"` if empty. |
-
-### `MouseScroll`
-
-Simulates a scroll wheel event.
-
-```toml
-type = "MouseScroll"
-dx = 0.0
-dy = 3.0
-label = "Scroll"   # optional display label
-```
-
-| Field | Type | Required | Description |
-|-------|------|----------|-------------|
-| `dx` | f64 | Yes | Horizontal scroll delta |
-| `dy` | f64 | Yes | Vertical scroll delta (positive = scroll up, negative = scroll down) |
-| `label` | String | No | Human-readable label. Falls back to `"Mouse"` if empty. |
-
-## The `[[profiles]]` Section
-
-Per-application overrides that remap hub buttons only when a specific application is in the foreground. The profiles list is checked **in order** — the first profile whose `app_id` matches the frontmost application is used.
-
-### Profile matching
-
-A profile matches when the currently focused application's bundle identifier (on macOS) or executable name (on Windows) equals the `app_id` field.
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `app_id` | String | Application identifier. On macOS this is the bundle ID (e.g. `"com.apple.Terminal"`). On Windows this is the executable name. |
-| `app_name` | String | Human-readable name for display purposes only (not used for matching). |
-| `mappings` | Table | A `ButtonMappingSet` with only the fields to override. |
-
-### Override semantics
-
-Within a `[[profiles]]` section, the `mappings` table follows the same structure as `[default]` but every field is **optional**. Missing fields **inherit** from `[default]` automatically.
-
-The merge logic works as follows:
-1. Start with the complete `[default]` mapping set.
-2. For the matching profile, take every field that is present (not `None` in the TOML) and replace it.
-3. Fields omitted from the profile keep their default value.
-
-This means a profile can override a single button while leaving all others unchanged.
-
-### Example profile
+Profiles are checked in order. The first matching `app_id` is merged over `[default]`; omitted mapping fields inherit their defaults.
 
 ```toml
 [[profiles]]
@@ -316,129 +197,14 @@ app_name = "Terminal"
 
 [profiles.mappings]
 button_top_left = { type = "Keyboard", binding = "Cmd+N" }
-
-[[profiles]]
-app_id = "com.google.Chrome"
-app_name = "Google Chrome"
-
-[profiles.mappings]
-knob_cw = { type = "MediaKey", key_type = 16 }      # Play/Pause
-knob_ccw = { type = "MediaKey", key_type = 17 }     # Next track
 ```
 
-## The `[logging]` Section
+`logging.loglevel` defaults to `"info"` when omitted, while the generated file sets `"debug"`. Runtime handling recognizes `debug`, `info`, and `warn`; an unrecognized value falls back to info behavior.
 
-Controls logging verbosity and destination.
+## Migration, Loading, and Saving
 
-```toml
-[logging]
-loglevel = "debug"
-```
+Schema `0` or other older input is migrated in memory to schema `2`. Entries without identity become pin-less `pending` entries. Migration preserves `blocked` identities and complete `pinned` identities; every other identity, including `legacy` and incomplete pinned data, becomes `pending`. Loading does not rewrite the source file; the migrated form is persisted only by an explicit save.
 
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `loglevel` | String | `"info"` | Minimum log level. Accepted values: `"debug"` (all events), `"info"` (key events), `"warn"` (problems only). Case-sensitive. |
+A schema version greater than `2` fails migration as unsupported. On the file load path, migration, parse, or read failure falls through to regeneration of the generated defaults; callers using the migration function directly receive the error.
 
-The runtime interprets values as follows:
-- `"debug"` — `LogLevel::Debug`: most verbose, includes all HID events.
-- `"info"` — `LogLevel::Info`: default, shows key events only.
-- `"warn"` — `LogLevel::Warn`: only problems and errors.
-- Any other value defaults to `LogLevel::Info`.
-
-## Complete Annotated Example
-
-```toml
-# override-hub configuration
-#
-# This file controls:
-#   1. Which USB HID devices/interfaces to seize — [device] section
-#   2. What each hub button does — [default] section
-#   3. Per-application overrides — [[profiles]] (advanced)
-#   4. Logging behaviour — [logging] section
-
-# ── Device identification (whitelist) ────────────────────────────────────────
-# Three interfaces are seized:
-#   1. Hub Interface 0  — keyboard (button combos)
-#   2. Hub Interface 1  — consumer control (knob rotate + click)
-#   3. Audio chip        — consumer control (Play/Pause)
-#
-# Each [[device.seize]] uses the hub's VID:PID (0x05AC:0x029C) but targets
-# a different HID usage page/collection. The audio chip uses a different
-# VID:PID pair (0x0C76:0x1710).
-
-[device]
-
-[[device.seize]]
-vendor_id = "0x05AC"
-product_id = "0x029C"
-usage_page = 1      # Generic Desktop
-usage = 6           # Keyboard
-
-[[device.seize]]
-vendor_id = "0x05AC"
-product_id = "0x029C"
-usage_page = 12     # Consumer
-usage = 1           # Consumer Control
-
-[[device.seize]]
-vendor_id = "0x0C76"
-product_id = "0x1710"
-usage_page = 12     # Consumer
-usage = 1           # Consumer Control
-
-# ── Default key bindings ────────────────────────────────────────────────────
-# These apply when no per-app profile matches.
-
-[default]
-
-[default.button_top_left]
-type = "Keyboard"
-binding = "Shift+Cmd+N"
-
-[default.button_top_left_hold]
-type = "Keyboard"
-binding = "Cmd+T"
-
-[default.button_bottom_right]
-type = "Keyboard"
-binding = "Shift+Cmd+4"
-
-[default.button_bottom_right_hold]
-type = "Keyboard"
-binding = "Shift+Cmd+3"
-
-[default.play_pause]
-type = "MediaKey"
-key_type = 16       # Play/Pause
-
-[default.knob_cw]
-type = "MediaKey"
-key_type = 0        # Vol+
-
-[default.knob_ccw]
-type = "MediaKey"
-key_type = 1        # Vol-
-
-[default.knob_click]
-type = "MediaKey"
-key_type = 7        # Mute
-
-# ── Logging ──────────────────────────────────────────────────────────────────
-# level: "debug" (all), "info" (key events), "warn" (problems only).
-
-[logging]
-loglevel = "debug"
-
-# ── Per-app profiles (advanced) ──────────────────────────────────────────────
-# Only override the buttons you want to change — missing fields
-# automatically inherit the [default] mapping.
-#
-# Example: Terminal.app gets plain Cmd+N instead of Shift+Cmd+N:
-#
-# [[profiles]]
-# app_id = "com.apple.Terminal"
-# app_name = "Terminal"
-#
-# [profiles.mappings]
-# button_top_left = { type = "Keyboard", binding = "Cmd+N" }
-```
+On Unix, loading and saving follow the protections detailed in [configuration security](../concepts/config-security.md): secure directory ownership/modes, a non-blocking directory lock, `O_NOFOLLOW`, descriptor-based file checks, owner-only files, and atomic synchronized replacement. A rejected unsafe file is not read or overwritten; malformed or unsupported content is regenerated from defaults.

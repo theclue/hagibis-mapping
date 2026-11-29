@@ -78,8 +78,9 @@ use slots::{Admit, SlotTable, XpcConn};
 pub const MACH_SERVICE_NAME: &str = "com.gabrielebaldassarre.override-hub.daemon";
 /// First real-user uid (nobody below this may connect).
 pub const MIN_AGENT_UID: u32 = 500;
-/// Concurrent connection capacity (one per uid; agents never legitimately
-/// exceed a handful — a saturated table rejects the NEW connection).
+/// Slot-table capacity. Established (post-hello) slots are never evicted and
+/// bound this table; pending (pre-hello) entries are recyclable, so pending
+/// squatters can never lock out the real console agent (see [`slots::SlotTable`]).
 const MAX_SLOTS: usize = 8;
 /// Run-loop pump slice on the seize thread.
 const PUMP_MS: u64 = 50;
@@ -108,6 +109,25 @@ fn discovery_reply_is_valid(
         && matches!(status, "complete" | "error" | "timeout")
         && (status != "complete"
             || (!identities.is_empty() && identities.len() <= xpc_schema::MAX_DISCOVERY_RESULTS))
+}
+
+/// Pure kernel for the `discover_reply`: (result, timed_out) → (status, error,
+/// identities). A timed-out operation ALWAYS replies `status="timeout"` with
+/// EMPTY identities — a late success is discarded — so the reply builder's
+/// invariant (non-complete ⇒ no identities) holds and the agent always gets a
+/// well-formed `discover_reply` instead of a silently dropped one.
+fn discovery_reply_state(
+    result: &Result<Vec<DeviceIdentity>, String>,
+    timed_out: bool,
+) -> (&'static str, Option<&'static str>, Vec<DeviceIdentity>) {
+    if timed_out {
+        return ("timeout", Some("discovery timeout"), Vec::new());
+    }
+    match result {
+        Ok(identities) => ("complete", None, identities.clone()),
+        Err(e) if e == "discovery timeout" => ("timeout", Some("discovery timeout"), Vec::new()),
+        Err(_) => ("error", Some("discovery failed"), Vec::new()),
+    }
 }
 
 fn worker_open_is_current(
@@ -217,7 +237,6 @@ struct Control {
 }
 
 struct DiscoveryOperation {
-    generation: u64,
     slot: usize,
     requester_generation: u64,
     request_id: u64,
@@ -235,7 +254,6 @@ struct DiscoveryRequest {
 
 #[derive(Default)]
 struct DiscoveryState {
-    next_generation: u64,
     next_discovery_id: u64,
     next_lease_id: u64,
     operation: Option<DiscoveryOperation>,
@@ -366,18 +384,10 @@ impl Server {
             state.quarantined = true;
         }
         drop(state);
-        let status = match &result {
-            Ok(_) => "complete",
-            Err(error) if error == "discovery timeout" => "timeout",
-            Err(_) => "error",
-        };
-        let status = if timed_out { "timeout" } else { status };
-        let identities = result.clone().unwrap_or_default();
-        let error = (status != "complete").then_some(if status == "timeout" {
-            "discovery timeout"
-        } else {
-            "discovery failed"
-        });
+        // Timed-out ⇒ status "timeout" with empty identities (late success
+        // discarded), so the builder never returns NULL and the agent always
+        // receives a discover_reply.
+        let (status, error, identities) = discovery_reply_state(&result, timed_out);
         let reply = frame::build_discovery_reply(
             op.request_id,
             op.discovery_id,
@@ -532,7 +542,15 @@ impl Server {
                     xpc_ffi::xpc_release(conn);
                 }
             }
-            Err(Admit::Accepted { .. }) => unreachable!(),
+            Err(Admit::Accepted { .. }) => {
+                // Impossible by construction (admit returns Ok on accept);
+                // log-and-skip instead of panicking in a root daemon.
+                log_warn!("daemon", "internal: admit returned Err(Accepted); rejecting");
+                unsafe {
+                    xpc_ffi::xpc_connection_cancel(conn);
+                    xpc_ffi::xpc_release(conn);
+                }
+            }
             Ok(admission) => {
                 let index = admission.index;
                 if let Some(old) = admission.replaced_pending {
@@ -647,6 +665,12 @@ impl Server {
         }
         drop(ctrl);
         drop(slots);
+        // Privileged RPC: re-validate the peer's executable identity (the
+        // process could have exec'd another binary since hello).
+        if let Err(e) = self.revalidate_peer_identity(index, generation, conn) {
+            self.revoke_slot(index, generation, conn, Some(id), &e);
+            return;
+        }
         let selector = DiscoverySelector {
             vid: read_object_u64(msg, b"selector", b"vid").unwrap_or(0) as i32,
             pid: read_object_u64(msg, b"selector", b"pid").unwrap_or(0) as i32,
@@ -673,21 +697,17 @@ impl Server {
                 "discovery busy or unavailable",
             );
         }
-        state.next_generation = state
-            .next_generation
-            .checked_add(1)
-            .expect("generation exhausted");
-        state.next_discovery_id = state
-            .next_discovery_id
-            .checked_add(1)
-            .expect("discovery id exhausted");
-        state.next_lease_id = state
-            .next_lease_id
-            .checked_add(1)
-            .expect("lease id exhausted");
-        let op_generation = state.next_generation;
-        let discovery_id = state.next_discovery_id;
-        let lease_id = state.next_lease_id;
+        // Log-and-skip instead of expect(): an exhausted id space must reject
+        // the RPC, never panic the root daemon.
+        let (Some(discovery_id), Some(lease_id)) = (
+            state.next_discovery_id.checked_add(1),
+            state.next_lease_id.checked_add(1),
+        ) else {
+            drop(state);
+            return self.reject_message(index, generation, conn, id, "id space exhausted");
+        };
+        state.next_discovery_id = discovery_id;
+        state.next_lease_id = lease_id;
         let (tx, rx) = mpsc::channel();
         if self
             .discovery_tx
@@ -710,7 +730,6 @@ impl Server {
         }
         unsafe { xpc_ffi::xpc_retain(conn) };
         state.operation = Some(DiscoveryOperation {
-            generation: op_generation,
             slot: index,
             requester_generation: generation,
             request_id: id,
@@ -720,6 +739,88 @@ impl Server {
             conn: conn as usize,
             result: rx,
         });
+    }
+
+    /// Re-validate the peer's executable identity before a privileged RPC
+    /// (seize_set / release / discover). Runs per RPC — not per report — so it
+    /// stays cheap: one `proc_pidpath` plus the no-follow openat walk in
+    /// [`auth`]. The expected identity is the one captured at admission/hello
+    /// and stored in the slot; a peer that exec'd another binary fails here.
+    fn revalidate_peer_identity(
+        &self,
+        index: usize,
+        generation: u64,
+        conn: xpc_ffi::xpc_connection_t,
+    ) -> Result<(), String> {
+        let expected = {
+            let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let live = slots.established(index)
+                && slots.established_conn_of(index).is_some_and(|c| c.0 == conn)
+                && generation_is_current(
+                    self.slot_generations[index].load(Ordering::Acquire),
+                    generation,
+                );
+            if !live {
+                return Err("slot is not the established owner of this callback".into());
+            }
+            slots.established_identity_of(index).copied()
+        };
+        let Some(expected) = expected else {
+            return Err("slot carries no admission identity".into());
+        };
+        let pid = unsafe { xpc_ffi::xpc_connection_get_pid(conn) };
+        let euid = unsafe { xpc_ffi::xpc_connection_get_euid(conn) };
+        let mut audit = [0u32; 8];
+        unsafe { xpc_ffi::xpc_connection_get_audit_token(conn, &mut audit) };
+        let path = peer_executable_path(pid)
+            .ok_or_else(|| "cannot resolve peer executable path".to_string())?;
+        auth::revalidate_peer_admission(
+            expected,
+            pid,
+            euid,
+            audit[5] as i32,
+            audit[1],
+            &path,
+            ALLOW_UNSIGNED_DEVELOPMENT_AGENT.load(Ordering::Acquire),
+        )
+        .map(|_| ())
+    }
+
+    /// Reject the in-flight message and drop the slot: used when per-RPC
+    /// identity re-validation fails (the peer exec'd another binary). The
+    /// error reply goes out first (the slot still owns the connection), then
+    /// the slot is removed exactly and its connection cancelled/released.
+    fn revoke_slot(
+        &self,
+        index: usize,
+        generation: u64,
+        conn: xpc_ffi::xpc_connection_t,
+        id: Option<u64>,
+        error: &str,
+    ) {
+        if let Some(id) = id {
+            self.reject_message(index, generation, conn, id, error);
+        }
+        let removed = {
+            let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+            let uid = slots.uid_of(index).unwrap_or(0);
+            slots
+                .remove_exact(index, uid, generation, &XpcConn(conn))
+                .ok()
+        };
+        if let Some(stale) = removed {
+            self.clear_slot_block(index, generation);
+            log_warn!(
+                "daemon",
+                "slot {index} revoked, peer identity changed since admission: {error}"
+            );
+            unsafe {
+                xpc_ffi::xpc_connection_cancel(stale.0);
+                xpc_ffi::xpc_release(stale.0);
+            }
+            self.collector.drain();
+            self.recompute_console_agent();
+        }
     }
 
     fn reject_message(
@@ -838,7 +939,7 @@ impl Server {
         _msg: xpc_ffi::xpc_object_t,
         id: u64,
     ) {
-        let version = read_str(_msg, b"proto").unwrap_or_default();
+        let version = read_typed_str(_msg, b"proto", xpc_schema::MAX_PROTO).unwrap_or_default();
         if version != xpc_schema::PROTOCOL {
             self.reject_message(index, generation, conn, id, "invalid hello");
             return;
@@ -995,17 +1096,18 @@ impl Server {
         {
             return self.reject_message(index, generation, conn, id, "Hello required first");
         }
-        let outcome = match read_str(_msg, b"config") {
-            None => Err("missing 'config' string".to_string()),
-            Some(cfg) => policy::validate_seize_config(&cfg).and_then(|ms| {
-                // Empty sets are rejected here; the agent stops the seize via
-                // the dedicated `release` RPC to keep intents unambiguous.
-                if ms.is_empty() {
-                    Err("empty match set — use release instead".to_string())
-                } else {
-                    Ok(ms)
-                }
-            }),
+        // Privileged RPC: re-validate the peer's executable identity first.
+        if let Err(e) = self.revalidate_peer_identity(index, generation, conn) {
+            self.revoke_slot(index, generation, conn, Some(id), &e);
+            return;
+        }
+        // Bounded at the FFI boundary: the config string is length-checked via
+        // xpc_string_get_length BEFORE it is copied into a Rust String.
+        let outcome = match read_typed_str(_msg, b"config", xpc_schema::MAX_SEIZE_CONFIG) {
+            None => Err("missing, mistyped, or oversized 'config' string".to_string()),
+            // Empty sets are rejected by policy; the agent stops the seize via
+            // the dedicated `release` RPC to keep intents unambiguous.
+            Some(cfg) => policy::validate_seize_config(&cfg),
         };
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let Some(current) = slots.conn_of(index).copied() else {
@@ -1073,6 +1175,11 @@ impl Server {
             .established(index)
         {
             return self.reject_message(index, generation, conn, id, "Hello required first");
+        }
+        // Privileged RPC: re-validate the peer's executable identity first.
+        if let Err(e) = self.revalidate_peer_identity(index, generation, conn) {
+            self.revoke_slot(index, generation, conn, Some(id), &e);
+            return;
         }
         let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
         let Some(current) = slots.conn_of(index).copied() else {
@@ -1187,7 +1294,10 @@ impl Server {
                         mgr.release();
                         self.seize_state.store(SEIZE_OFF, Ordering::Relaxed);
                     }
-                    SeizeOp::Nothing => unreachable!("filtered above"),
+                    SeizeOp::Nothing => {
+                        // The outer guard already filtered Nothing; skip
+                        // defensively instead of panicking in the root daemon.
+                    }
                 }
             }
 
@@ -1287,7 +1397,7 @@ fn type_is_error(object_type: xpc_ffi::xpc_type_t) -> bool {
 }
 
 fn decode_message(object: xpc_ffi::xpc_object_t) -> Result<DecodedMessage, DecodeError> {
-    let kind = read_typed_str(object, b"type").ok_or_else(|| DecodeError {
+    let kind = read_typed_str(object, b"type", xpc_schema::MAX_TYPE).ok_or_else(|| DecodeError {
         id: None,
         message: "missing or invalid type".into(),
     })?;
@@ -1320,7 +1430,7 @@ fn decode_message(object: xpc_ffi::xpc_object_t) -> Result<DecodedMessage, Decod
         xpc_schema::TYPE_HELLO => serde_json::json!({
             "type": kind,
             "id": id,
-            "proto": read_typed_str(object, b"proto").ok_or_else(|| DecodeError {
+            "proto": read_typed_str(object, b"proto", xpc_schema::MAX_PROTO).ok_or_else(|| DecodeError {
                 id: Some(id),
                 message: "invalid proto".into(),
             })?,
@@ -1328,8 +1438,8 @@ fn decode_message(object: xpc_ffi::xpc_object_t) -> Result<DecodedMessage, Decod
         xpc_schema::TYPE_SEIZE_SET => serde_json::json!({
             "type": kind,
             "id": id,
-            "config": read_typed_str(object, b"config")
-                .filter(|s| s.len() <= xpc_schema::MAX_SEIZE_CONFIG)
+            // Bounded before allocation at the FFI boundary (see read_typed_str).
+            "config": read_typed_str(object, b"config", xpc_schema::MAX_SEIZE_CONFIG)
                 .ok_or_else(|| DecodeError {
                     id: Some(id),
                     message: "invalid or oversized config".into(),
@@ -1416,12 +1526,26 @@ fn read_required_u64(dict: xpc_ffi::xpc_object_t, key: &[u8]) -> Option<u64> {
     Some(unsafe { xpc_ffi::xpc_dictionary_get_uint64(dict, k.as_ptr()) })
 }
 
-fn read_typed_str(dict: xpc_ffi::xpc_object_t, key: &[u8]) -> Option<String> {
+/// Pure bound check, in the same unit as `xpc_string_get_length` (bytes, NUL
+/// excluded): a string longer than `max_len` is rejected before allocation.
+fn string_len_within_bound(len: usize, max_len: usize) -> bool {
+    len <= max_len
+}
+
+/// Type-strict string read with the length bound applied at the FFI boundary:
+/// `xpc_string_get_length` is checked BEFORE the bytes are copied into a Rust
+/// String, so an oversized value never reaches an allocation (it reads as
+/// `None`, i.e. "invalid").
+fn read_typed_str(dict: xpc_ffi::xpc_object_t, key: &[u8], max_len: usize) -> Option<String> {
     let k = CString::new(key).ok()?;
     let value = unsafe { xpc_ffi::xpc_dictionary_get_value(dict, k.as_ptr()) };
     if value.is_null()
         || unsafe { xpc_ffi::xpc_get_type(value) } != unsafe { xpc_ffi::_xpc_type_string }
     {
+        return None;
+    }
+    let len = unsafe { xpc_ffi::xpc_string_get_length(value) };
+    if !string_len_within_bound(len, max_len) {
         return None;
     }
     read_str(dict, key)
@@ -1750,10 +1874,10 @@ mod tests {
 
     /// The inbound-message readers run against plain in-process dictionaries
     /// (no connection needed): string-or-none semantics of `read_str` and the
-    /// error-type sniff of `type_is_error` guard every RPC handler. NOTE: the
-    /// dict is built here with proper NUL-terminated CString keys — the
-    /// daemon's own reply builders (`frame::build_reply`) currently violate
-    /// the C-API contract (raw &str pointers, see red repro in frame tests).
+    /// error-type sniff of `type_is_error` guard every RPC handler. The dict is
+    /// built here with proper NUL-terminated CString keys — as do the daemon's
+    /// reply builders (`frame::build_reply` / `RawReportFrame::to_xpc`), which
+    /// fixed the earlier raw-&str-pointer contract violation.
     #[cfg(target_os = "macos")]
     #[test]
     fn dictionary_helpers_read_strings_and_detect_types() {
@@ -1774,6 +1898,108 @@ mod tests {
             // A dictionary is not the XPC error type; this is what every
             // slot event handler checks first.
             assert!(!type_is_error(xpc_ffi::xpc_get_type(dict)));
+            xpc_ffi::xpc_release(dict);
         }
+    }
+
+    #[test]
+    fn string_bound_is_inclusive_of_the_max() {
+        assert!(string_len_within_bound(0, xpc_schema::MAX_SEIZE_CONFIG));
+        assert!(string_len_within_bound(
+            xpc_schema::MAX_SEIZE_CONFIG,
+            xpc_schema::MAX_SEIZE_CONFIG
+        ));
+        assert!(!string_len_within_bound(
+            xpc_schema::MAX_SEIZE_CONFIG + 1,
+            xpc_schema::MAX_SEIZE_CONFIG
+        ));
+    }
+
+    /// Oversized inbound strings are rejected at the FFI boundary — before the
+    /// copy into a Rust String — by checking xpc_string_get_length first.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn read_typed_str_bounds_the_string_before_copying() {
+        let dict = unsafe { xpc_ffi::xpc_dictionary_create(std::ptr::null(), std::ptr::null(), 0) };
+        assert!(!dict.is_null());
+        unsafe {
+            let key = CString::new("config").unwrap();
+            let at_max = "x".repeat(xpc_schema::MAX_SEIZE_CONFIG);
+            let over_max = "x".repeat(xpc_schema::MAX_SEIZE_CONFIG + 1);
+            let at_max_c = CString::new(at_max).unwrap();
+            let over_max_c = CString::new(over_max).unwrap();
+            let s_ok = xpc_ffi::xpc_string_create(at_max_c.as_ptr());
+            let s_big = xpc_ffi::xpc_string_create(over_max_c.as_ptr());
+            assert!(!s_ok.is_null() && !s_big.is_null());
+            // xpc_string_get_length: bytes without the NUL.
+            assert_eq!(xpc_ffi::xpc_string_get_length(s_ok), xpc_schema::MAX_SEIZE_CONFIG);
+            assert_eq!(
+                xpc_ffi::xpc_string_get_length(s_big),
+                xpc_schema::MAX_SEIZE_CONFIG + 1
+            );
+            xpc_ffi::xpc_dictionary_set_value(dict, key.as_ptr(), s_ok);
+            assert_eq!(
+                read_typed_str(dict, b"config", xpc_schema::MAX_SEIZE_CONFIG)
+                    .as_ref()
+                    .map(String::len),
+                Some(xpc_schema::MAX_SEIZE_CONFIG)
+            );
+            xpc_ffi::xpc_dictionary_set_value(dict, key.as_ptr(), s_big);
+            assert_eq!(
+                read_typed_str(dict, b"config", xpc_schema::MAX_SEIZE_CONFIG),
+                None,
+                "oversized config must be rejected before allocation"
+            );
+            xpc_ffi::xpc_release(s_ok);
+            xpc_ffi::xpc_release(s_big);
+            xpc_ffi::xpc_release(dict);
+        }
+    }
+
+    fn sample_identity() -> DeviceIdentity {
+        DeviceIdentity {
+            location_id: 0x01A2B3C4,
+            vid: 0x0C76,
+            pid: 0x1710,
+            usage_page: 12,
+            usage: 1,
+            product: "Hub".into(),
+            serial: None,
+        }
+    }
+
+    #[test]
+    fn discovery_timeout_with_late_success_replies_timeout_with_empty_identities() {
+        // The old bug: status=timeout combined with the late (non-empty)
+        // result made the reply builder return NULL and the reply was never
+        // sent. Now the late success is discarded.
+        let late = Ok(vec![sample_identity()]);
+        let (status, error, identities) = discovery_reply_state(&late, true);
+        assert_eq!(status, "timeout");
+        assert_eq!(error, Some("discovery timeout"));
+        assert!(identities.is_empty());
+        assert!(discovery_reply_is_valid(status, 1, 1, &identities));
+    }
+
+    #[test]
+    fn discovery_reply_state_maps_results_consistently() {
+        let ok = Ok(vec![sample_identity(), sample_identity()]);
+        let (status, error, identities) = discovery_reply_state(&ok, false);
+        assert_eq!(status, "complete");
+        assert_eq!(error, None);
+        assert_eq!(identities.len(), 2);
+        assert!(discovery_reply_is_valid(status, 1, 1, &identities));
+
+        let timeout = Err("discovery timeout".to_string());
+        let (status, error, identities) = discovery_reply_state(&timeout, false);
+        assert_eq!((status, error), ("timeout", Some("discovery timeout")));
+        assert!(identities.is_empty());
+        assert!(discovery_reply_is_valid(status, 1, 1, &identities));
+
+        let failed = Err("boom".to_string());
+        let (status, error, identities) = discovery_reply_state(&failed, false);
+        assert_eq!((status, error), ("error", Some("discovery failed")));
+        assert!(identities.is_empty());
+        assert!(discovery_reply_is_valid(status, 1, 1, &identities));
     }
 }

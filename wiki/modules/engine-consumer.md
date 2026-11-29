@@ -5,7 +5,7 @@ category: "modules"
 source_files:
   - "src/engine/consumer.rs"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # Consumer Report Handler
@@ -136,7 +136,7 @@ graph LR
 - **Config** — provides `ButtonMappingSet` and `TargetEvent` types (stored in the [`config.toml`](../config/config-toml.md) file) used for mapping and event resolution.
 - **[Backend](../modules/backend.md)** — provides the `Injector` trait that `injector_util::fire()` calls to dispatch events into the OS.
 
-The handler is also coupled to `injector_util::fire()` in the same engine module for generic event execution. Errors from firing are logged as warnings but never propagated.
+The handler is also coupled to `injector_util::fire()` in the same [engine module](./engine.md) for generic event execution. Errors from firing are logged as warnings but never propagated.
 
 ## Usage Example
 

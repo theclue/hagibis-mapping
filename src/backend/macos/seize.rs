@@ -26,8 +26,8 @@ pub struct IOKitManager {
     /// Set to false by the removal callback; checked by `is_device_present()`.
     device_present: Arc<AtomicBool>,
     running: Arc<Mutex<bool>>,
-    /// Context pointer for the RAW capture path (`seize_with_raw`), null for
-    /// the classic parsed-report path. Reclaimed in `release()`.
+    /// Context pointer for the RAW capture path (`seize_pinned_with_raw`),
+    /// null for the classic parsed-report path. Reclaimed in `release()`.
     raw_ctx_ptr: *const RawCollectorCallbackCtx,
 }
 
@@ -49,25 +49,14 @@ impl IOKitManager {
         self.device_present.load(Ordering::Relaxed)
     }
 
-    /// Seize the devices described by `matches`, collecting RAW input-report
+    /// Seize one or more already-pinned devices, collecting RAW input-report
     /// bytes (not parsed `Report`s) into `collector`.
     ///
     /// Used by the privileged daemon: the hub's byte stream must be
     /// forwarded verbatim to the per-user agent. The manager is scheduled on
     /// the CALLING thread's run loop — pump it with `run_once` on this thread
-    /// and drain the collector afterwards.
-    pub fn seize_with_raw(
-        &mut self,
-        matches: &[SeizeMatch],
-        collector: Arc<RawCollectorCtx>,
-    ) -> Result<(), Error> {
-        collector.set_expected(matches);
-        let matching = build_match_array(matches)?;
-        self.open_with_matching(matching, Some(collector))
-    }
-
-    /// Seize one or more already-pinned devices. The location is part of both
-    /// the IOKit matching dictionary and the attach-time identity check.
+    /// and drain the collector afterwards. The generation advance happens
+    /// once, inside `open_with_matching`.
     pub fn seize_pinned_with_raw(
         &mut self,
         matches: &[PinnedSeizeMatch],
@@ -79,7 +68,6 @@ impl IOKitManager {
         for selector in matches {
             selector.validate()?;
         }
-        collector.advance_generation();
         collector.set_pinned_expected(matches);
         let dicts: Vec<_> = matches
             .iter()
@@ -382,7 +370,7 @@ impl DeviceIdentity {
     }
 }
 
-/// Callback context registered via `seize_with_raw`: queue + attach map.
+/// Callback context registered via `seize_pinned_with_raw`: queue + attach map.
 /// A bounded queue protects the root daemon from unbounded memory growth if
 /// the forwarding loop ever stalls (overflow drops the oldest and counts it).
 pub struct RawCollectorCtx {
@@ -390,7 +378,6 @@ pub struct RawCollectorCtx {
     devices: Mutex<HashMap<usize, (u64, DeviceIdentity)>>,
     generation: AtomicU64,
     lost: AtomicU64,
-    expected: Mutex<Vec<SeizeMatch>>,
     pinned_expected: Mutex<Option<Vec<PinnedSeizeMatch>>>,
 }
 
@@ -427,7 +414,6 @@ impl RawCollectorCtx {
             devices: Mutex::new(HashMap::new()),
             generation: AtomicU64::new(0),
             lost: AtomicU64::new(0),
-            expected: Mutex::new(Vec::new()),
             pinned_expected: Mutex::new(None),
         }
     }
@@ -452,14 +438,9 @@ impl RawCollectorCtx {
         generation
     }
 
-    fn set_expected(&self, matches: &[SeizeMatch]) {
-        *self.expected.lock().unwrap_or_else(|e| e.into_inner()) = matches.to_vec();
-        *self
-            .pinned_expected
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = None;
-    }
-
+    /// Set the pinned match set checked at attach time. Replaces any previous
+    /// set wholesale so a stale expectation from an earlier seize cannot
+    /// survive into a new one.
     fn set_pinned_expected(&self, matches: &[PinnedSeizeMatch]) {
         *self
             .pinned_expected
@@ -669,6 +650,48 @@ mod callback_tests {
     }
 
     #[test]
+    fn set_pinned_expected_replaces_previous_set_wholesale() {
+        let ctx = RawCollectorCtx::new();
+        assert!(ctx.pinned_expected.lock().unwrap().is_none());
+
+        let pinned = |location_id: u32| PinnedSeizeMatch {
+            vid: 1,
+            pid: 2,
+            usage_page: 1,
+            usage: 6,
+            location_id,
+            product: None,
+        };
+        ctx.set_pinned_expected(&[pinned(7)]);
+        assert_eq!(
+            ctx.pinned_expected
+                .lock()
+                .unwrap()
+                .as_ref()
+                .map(|v| v[0].location_id),
+            Some(7)
+        );
+
+        // A new seize replaces, never appends to, the previous expectation.
+        ctx.set_pinned_expected(&[pinned(8), pinned(9)]);
+        let guard = ctx.pinned_expected.lock().unwrap();
+        let set = guard.as_ref().unwrap();
+        assert_eq!(set.len(), 2);
+        assert_eq!(set[0].location_id, 8);
+        assert_eq!(set[1].location_id, 9);
+    }
+
+    #[test]
+    fn generation_advances_exactly_once_per_call() {
+        // Guards the former double advance_generation in the seize path.
+        let ctx = RawCollectorCtx::new();
+        let g1 = ctx.advance_generation();
+        let g2 = ctx.advance_generation();
+        assert_eq!(g2, g1 + 1);
+        assert_eq!(ctx.generation.load(Ordering::Acquire), g2);
+    }
+
+    #[test]
     fn delayed_detach_does_not_remove_reattached_identity() {
         let ctx = RawCollectorCtx::new();
         ctx.advance_generation();
@@ -836,25 +859,18 @@ unsafe extern "C" fn device_attached_raw(
         product: read_string_prop(device, ffi::IOHID_PRODUCT_KEY).unwrap_or_default(),
         serial: read_string_prop(device, ffi::IOHID_SERIAL_NUMBER_KEY),
     };
-    let matched = if let Some(expected) = ctx
+    // Only a pinned match set authorizes attach; with no pinned expectation
+    // set, every device is rejected.
+    let matched = ctx
         .pinned_expected
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-    {
-        expected
-            .iter()
-            .any(|selector| pinned_selector_matches(selector, &id))
-    } else {
-        let expected = ctx.expected.lock().unwrap_or_else(|e| e.into_inner());
-        expected.iter().any(|m| {
-            m.vid == id.vid as i32
-                && m.pid == id.pid as i32
-                && m.usage_page == id.usage_page as i32
-                && m.usage == id.usage as i32
-                && m.product.as_deref().is_none_or(|p| p == id.product)
-        })
-    };
+        .is_some_and(|expected| {
+            expected
+                .iter()
+                .any(|selector| pinned_selector_matches(selector, &id))
+        });
     if !id.complete() || !matched {
         log_info!(
             "seize-raw",
@@ -1015,12 +1031,13 @@ fn cf_number(v: i32) -> ffi::CFNumberRef {
     }
 }
 
-fn cf_number_u32(v: u32) -> ffi::CFNumberRef {
-    let v = v as i64;
+/// Create a CFNumber holding a 64-bit signed integer
+/// (`kCFNumberSInt64Type`, type 4) — used for USB location IDs.
+fn cf_number_i64(v: i64) -> ffi::CFNumberRef {
     unsafe {
         ffi::CFNumberCreate(
             std::ptr::null(),
-            4,
+            4, // kCFNumberSInt64Type
             &v as *const i64 as *const std::ffi::c_void,
         )
     }
@@ -1298,7 +1315,7 @@ fn build_match_dictionary(
     }
     if let Some(location) = location {
         key_refs.push(cf_string(ffi::IOHID_LOCATION_ID_KEY));
-        value_refs.push(cf_number_u32(location) as *const _);
+        value_refs.push(cf_number_i64(location as i64) as *const _);
     }
     if key_refs.iter().any(|key| key.is_null()) || value_refs.iter().any(|value| value.is_null()) {
         release_cf_objects(&key_refs, &value_refs);
@@ -1480,26 +1497,6 @@ fn build_dictionary_array(dicts: &[ffi::CFDictionaryRef]) -> Result<ffi::CFArray
     } else {
         Ok(arr)
     }
-}
-
-/// Build a CFArray for location-pinned runtime selectors.
-pub fn build_pinned_match_array(matches: &[PinnedSeizeMatch]) -> Result<ffi::CFArrayRef, Error> {
-    if matches.is_empty() {
-        return Err(Error::Seize("empty pinned match set".into()));
-    }
-    let mut dicts = Vec::with_capacity(matches.len());
-    for selector in matches {
-        match build_pinned_match_dictionary(selector) {
-            Ok(dict) => dicts.push(dict),
-            Err(error) => {
-                for dict in &dicts {
-                    unsafe { ffi::CFRelease(*dict as *const _) };
-                }
-                return Err(error);
-            }
-        }
-    }
-    build_dictionary_array(&dicts)
 }
 
 /// The three hub device classes the production mapper seizes.

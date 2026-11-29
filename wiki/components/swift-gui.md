@@ -1,166 +1,205 @@
 ---
 title: "Swift GUI"
-description: "macOS menu-bar application for Hagibis hub binding configuration and live monitoring — a pure Unix-socket client of the per-user agent with SMAppService/TCC onboarding"
+description: "macOS menu-bar client for agent status, configuration, logs, and onboarding over the NDJSON Unix-socket protocol"
 category: "components"
 source_files:
   - "gui/main.swift"
   - "gui/AgentClient.swift"
   - "gui/Onboarding.swift"
-  - "gui/entitlements.plist"
   - "gui/Info.plist.in"
-  - "gui/hub.png"
-  - "gui/icon.png"
+  - "Makefile.in"
 created: "2026-06-25"
-last_updated: "2026-09-01"
+last_updated: "2026-09-02"
 ---
 
 # Swift GUI
 
 ## Purpose
 
-A native macOS menu-bar app for configuring hub bindings and watching the
-mapping engine. Since the [daemon + agent split](./daemon-agent.md) it is a
-**pure client**: all engine state lives in `hagibis-agent`, reached over a
-JSON-RPC NDJSON Unix socket (`~/Library/Application Support/override-hub/agent.sock`, [wire protocol](../../docs/protocol.md)).
-The GUI embeds no Rust engine, never elevates, and never touches IOKit — the
-(old) root/AEWP design and its C FFI bridge (`bridge.h`, `elevate.c`,
-`hagibis_*` symbols) are gone entirely.
+The Swift GUI is a native macOS menu-bar application and a pure client of the
+per-user agent. It connects to `~/Library/Application Support/override-hub/agent.sock`
+and exchanges JSON-RPC messages using the [NDJSON IPC protocol](../api/ipc-protocol.md).
+Engine state and configuration ownership remain in the
+[daemon and agent](./daemon-agent.md); the GUI provides controls, rendering,
+and setup guidance.
 
 ## Key Files
 
 | File | Role |
 |------|------|
-| `gui/main.swift` | AppKit app: menu bar, status visuals, monitor window + pills, binding editor, event/decision wiring (~840 lines) |
-| `gui/AgentClient.swift` | Socket client: `JSONValue` (lossless Codable), `Method`/`AgentEvent` enums mirroring `src/protocol.rs`, reconnect + re-handshake |
-| `gui/Onboarding.swift` | First-run Setup window: `SMAppService` agent/daemon registration + TCC prompts/settings deep-links + dev-fallback hints |
-| `gui/entitlements.plist` | Ad-hoc bundle entitlement (`com.apple.security.device.usb`); kept for the signed-helper carve-out |
-| `gui/Info.plist.in` | Bundle template (`LSUIElement`, identifier, `@APP_VERSION@`); the generated `Info.plist` is build output, not source |
-| `gui/hub.png`, `gui/icon.png` | Device photo overlay for the monitor window; 512×512 icon source for `AppIcon.icns` |
+| `gui/main.swift` | AppKit menu, status and monitor rendering, binding editor, event handling, and application lifecycle |
+| `gui/AgentClient.swift` | Lossless JSON model, protocol types, bounded NDJSON framing, RPC completion management, and reconnect logic |
+| `gui/Onboarding.swift` | `SMAppService` registration status, TCC controls, and development setup guidance |
+| `gui/Info.plist.in` | Generated bundle metadata template, including `LSUIElement` and the macOS 13 minimum |
+| `Makefile.in` | Swift build, development bundle assembly, installation, and development daemon targets |
 
 ## Architecture
 
 ```mermaid
 graph LR
-    GUI["HagibisMapping.app<br/>(menu bar, LSUIElement)"] --> AC["AgentClient<br/>NWConnection unix socket"]
-    AC --> AG["hagibis-agent<br/>engine + config owner"]
-    AG -- "push events" --> AC
-    GUI --> OB["Onboarding window<br/>SMAppService register + TCC"]
-    OB -- "register/verify" --> SM["launchd<br/>(Aqua + system domains)"]
+    GUI["HagibisMapping.app"] --> Client["AgentClient"]
+    Client -- "NDJSON over Unix socket" --> Agent["hagibis-agent"]
+    GUI --> Setup["OnboardingController"]
+    Setup --> Services["SMAppService and TCC"]
 ```
 
-Threading: every socket call in `AgentClient` runs on one dedicated serial
-queue; all handlers (`onStateChange`, `onReady`, `onEvent`) hop back to the
-main queue, so AppKit code never leaves the main thread.
+`AgentClient` confines connection state, receive buffering, pending calls, and
+timeouts to the serial `hub.agent-client` queue. It dispatches connection,
+ready, event, and RPC completion callbacks to the main queue before AppKit code
+handles them.
 
-## AgentClient — socket layer
+## Socket and JSON Handling
 
-- **Transport**: `NWConnection(to: .unix(path:))` with NDJSON framing (one
-  frame per line, partial lines buffered). If the socket file does not exist
-  yet (agent not launched) it backs off without a doomed syscall.
-- **Handshake**: `Hello{version:"1.0"}` must be the first frame on every
-  connection; the advertised agent major version gates compatibility, and
-  mid-run tears reconnect with exponential backoff then re-handshake.
-- **Codable mapping**: a JSON `Method` enum encodes PascalCase names exactly
-  as in the protocol doc (e.g. `.engineStart` ↔ `"EngineStart"`); responses
-  are decoded per call with `JSONValue.decode(v, as: EngineStatusResult.self)`
-  style. Unknown fields and unknown events are ignored, so a newer agent never
-  breaks the client.
-- `LogTail{follow:true}` is armed at `[ready]`; `LogLine` pushes are mirrored
-  to `NSLog` — there is no log window in this iteration.
+### Lossless values and checked numerics
 
-## Onboarding — first-run flow
+`JSONValue` preserves JSON numbers as signed `Int64`, unsigned `UInt64`, or
+`Double` rather than converting every number through a floating-point type.
+Its `Any` bridge also distinguishes `NSNumber` booleans from numeric values.
 
-`applicationDidFinishLaunching` checks `SMAppService.agent(plistName:)` /
-`.daemon(plistName:)` statuses; if either is not `.enabled` it opens the
-**Setup & Permissions…** window unprompted. The window offers four rows, plus
-a status line and a red error block:
+Configuration rendering uses `exactIntValue`, `exactUInt8Value`, and
+`exactDoubleValue`. These helpers reject booleans, overflow, fractional values
+where integers are required, and non-finite `Double`/`NSNumber` inputs. Media-key IDs, mouse
+buttons, and scroll values therefore cannot silently wrap or round.
 
-| Section | Control | Behavior |
-|---|---|---|
-| Agent (per-user session) | **Register** | `SMAppService.agent(plistName: "com.gabrielebaldassarre.override-hub.agent.plist").register()` — registers the LaunchAgent shipped in `Contents/Library/LaunchAgents/` (`plistName` is the file name *with* its `.plist` extension) |
-| Daemon (root) | **Register** | `SMAppService.daemon(plistName: "com.gabrielebaldassarre.override-hub.daemon.plist")` — the system-domain plist from `Contents/Library/LaunchDaemons/` |
-| (when `.requiresApproval`) | Open Login Items… | `SMAppService.openSystemSettingsLoginItems()` |
-| TCC: Accessibility / Input Monitoring | **Prompt…** | `TccTriggerPrompt` RPC (which:"accessibility" / "input_monitoring") → macOS consent dialog fires *for the agent binary* |
-| TCC rows | **Settings…** | deep-link `x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility` / `Privacy_ListenEvent` |
+### Bounded NDJSON framing
 
-Registration of a root daemon via `SMAppService` requires a **Developer ID**
-signature — on ad-hoc/dev builds `register()` throws; the window catches it
-and falls back to a printed dev recipe (copy binaries under
-`/usr/local/libexec`, `launchctl bootstrap gui/$UID <agent.plist>`, `sudo launchctl bootstrap system <daemon.plist>`), the same flow the README documents. TCC green/red dots come from `TccStatus` refreshes (`refreshTcc()`, also on every `TccDenied` event).
+Each encoded request receives one trailing newline. Incoming data is buffered
+across `NWConnection.receive` calls and drained one newline-delimited frame at
+a time. Blank lines are ignored. A complete line or an unterminated buffered
+line exceeding 64 KiB causes connection failure, teardown, and reconnect;
+malformed JSON within a bounded line is logged and ignored.
 
-## App lifecycle & live status
+The client demultiplexes decoded objects in protocol order: agent requests,
+events, then response IDs. Agent-initiated requests and unknown events are
+ignored. Known events are delivered on the main queue.
 
-- LSUIElement (`.accessory`) menu-bar only; the `?HM`/`○HM`/`●HM`/`!HM` glyph
-  maps agent connection + engine state (`stopped` / `starting` / `running` /
-  `error`), and "Start/Stop" toggles via `EngineStart`/`EngineStop` RPCs.
-- **Push-driven** state: `EngineStateChanged`, `ConfigReloaded`, `TrustPinRequest`, device attach/seize/reject events arrive through the ready stream; a 5 s `fallbackTimer` re-polls `EngineStatus` and the *locally observed* frontmost app (`NSWorkspace` — the protocol has no focus field; the GUI's own windows keep the previous value to avoid pill flicker).
-- A one-shot auto-start (`didAutoStart`) reproduces the legacy "engine starts
-  when the app launches": the first `onReady` fires `EngineStart`.
-- The pill monitor (below) shows *effective mapping labels*, not live-key LEDs:
-  the v1 agent protocol exposes engine/devices state only, so per-key flashes
-  and a live HID monitor need a protocol extension (deferred, see *Residual*).
+### Pending calls and exact-once completion
 
-## Monitor window (hub.png + pills)
+Normal requests use monotonically increasing `UInt64` IDs; ID `0` is reserved
+for `Hello`. Each pending callback has a 15-second timeout token. `finish` first
+removes the callback and cancels its timeout, so a response, timeout, or later
+send failure can complete that request only once. Teardown removes all pending
+callbacks and timeout tokens before failing the captured callbacks with
+`dropped`. Offline calls fail immediately on the main queue.
 
-`hub.png` at ~300 pt with eight pills (`btn_tl(_hold)`, `btn_br(_hold)`,
-`knob_cw/ccw`, `knob_click`, `play_pause`). Each pill label is resolved
-client-side as focused-app profile > `default` section > shipped defaults
-(`Cmd+R`, `Vol+`, …), via `effectiveLabel` on the `ConfigGet` cache refreshed
-at `[ready]`, after saves, and on `ConfigReloaded` pushes. Clicking a pill
-(located by `toolTip` over the image subviews) opens the editor for that
-control.
+## Connection and Hello Flow
 
-## Binding editor
+1. `start()` enters the serial queue and checks whether the socket path exists.
+2. A missing socket schedules reconnect without attempting a connection.
+3. When `NWConnection` becomes ready, the client clears its receive buffer,
+   starts receiving, and sends `Hello { version: "1.0" }` as request ID `0`.
+4. Only a successful response whose version starts with `1` marks the client
+   ready. The main-queue `onReady` callback then requests status, configuration,
+   TCC state, and `LogTail { follow: true }`.
+5. Failure, EOF, cancellation, an oversized frame, or an incompatible Hello
+   tears down the connection. Reconnect delay doubles from one second up to 30
+   seconds, with only one reconnect scheduled at a time. Every new connection
+   repeats Hello.
 
-Modal-like window editing one control at a time:
+On the first successful ready callback, the GUI also sends `EngineStart` once
+to retain launch auto-start behavior. Reconnecting does not repeat that start.
 
-- **App dropdown**: "Default" plus running `.regular`-policy apps, merged with
-  apps that already own profiles in the config. Pre-selects the focused app
-  when it has a profile.
-- **Type radios**: Keyboard (a `KeyCaptureField` capturing Cmd/Shift/Opt/
-  Ctrl+key into a "Cmd+…"-style string), MediaKey (`Vol+`, `Vol−`, `Mute`,
-  `Play/Pause` — **only the four key types both platforms inject**, so a
-  binding saved here never silently fails on Windows; brightness/eject stay
-  macOS-only system events), Mouse (click/scroll gestures with fixed dx/dy).
-- **Save**: mutates the in-memory config dict (`default` section or a
-  profile's `mappings`) and sends `ConfigSave{json}`; the agent validates
-  and persists (it is the *only* config writer — the GUI never touches
-  `config.toml` directly), then the client sends a `ConfigReload` for
-  symmetry and lets the `ConfigReloaded` push refresh its cache.
+## Status, Configuration, and Log Rendering
 
-## Trust prompts
+### Status
 
-A `TrustPinRequest` push (TOFU saw an unpinned device identity — see [TOFU](./daemon-agent.md#tofu-device-trust)) pops a three-button `NSAlert`: *Allow permanently* → `TrustPin`, *Block permanently* → `TrustBlock`, *Ask later* → no-op. Results feed the agent's decision engine; the GUI itself enforces nothing.
+The status item renders `?HM` while disconnected, `●HM` while running, `!HM`
+for an engine error, and `○HM` otherwise. Its menu shows agent connectivity,
+Accessibility and Input Monitoring indicators, and a Start/Stop command backed
+by `EngineStart` and `EngineStop`.
 
-## Build & packaging
+`EngineStateChanged` drives normal updates. A five-second fallback timer polls
+`EngineStatus` when connected and refreshes the frontmost application through
+`NSWorkspace`. When one of the GUI's own windows is frontmost, the previous app
+identifier is retained to avoid profile-label flicker. Quitting the GUI stops
+the socket client but intentionally leaves the agent engine running.
 
-`make gui` compiles the three Swift files in one module (`swiftc -o gui/HagibisMapping … -framework Foundation -framework AppKit -framework ServiceManagement`) — no clang shim, no Rust `.a` link in-process anymore. `make dist` assembles:
+### Configuration
 
+The monitor displays eight effective binding labels over `hub.png`. Labels are
+resolved as frontmost-application profile, then `default`, then the shipped GUI
+fallback. They describe mappings rather than live key activity because the
+current protocol exposes engine and device state, not per-control events.
+
+`ConfigGet` refreshes the cache after Hello, before opening the editor, and on
+`ConfigReloaded`. The editor supports keyboard shortcuts, the cross-platform
+media keys Volume Up, Volume Down, Mute, and Play/Pause, and fixed click or
+scroll gestures. Saving sends the modified object through `ConfigSave`, updates
+the local cache after success, and requests `ConfigReload`; the GUI does not
+write the configuration file directly. The broader configuration workflow is
+covered in [Getting Started](../getting-started.md).
+
+### Logs and events
+
+After Hello, `LogTail { follow: true }` subscribes to `LogLine` events. The GUI
+renders each line to the system log with its agent-provided level; it does not
+provide a separate log window. Device attach, seize, rejection, and TCC denial
+events are also logged. TCC denial additionally refreshes permission status.
+
+## Trust UX
+
+`TrustPinRequest` opens an informational **Device pending trust** alert. The GUI
+never sends `TrustPin` or `TrustBlock`, and dismissing the alert performs no
+trust action. The device remains Pending.
+
+The alert directs the user to the [CLI](../modules/cli.md) discovery workflow.
+Discovery and the `--pin` or `--block` decision must be part of the same
+combined invocation/session, for example:
+
+```text
+./target/debug/hagibis_hub_mapper discover --config-index N --pin --identity-index M
+./target/debug/hagibis_hub_mapper discover --config-index N --block --identity-index M
 ```
-HagibisMapping.app/Contents/
-├── Info.plist                       # LSUIElement=true, id com.gabrielebaldassarre.override-hub
-├── MacOS/HagibisMapping             # GUI executable
-├── Helpers/hagibis-agent            # cargo --release --bins (nested-signed)
-├── Helpers/hagibis-daemon
-├── Library/LaunchAgents/com.gabrielebaldassarre.override-hub.agent.plist
-├── Library/LaunchDaemons/com.gabrielebaldassarre.override-hub.daemon.plist
-└── Resources/{AppIcon.icns,hub.png}
-```
 
-All Mach-Os sign ad-hoc with hardened runtime + `entitlements.plist` (nested
-first, bundle `--deep` after, with a codesign self-check); quarantine is
-cleared and TCC reset for the bundle id on each `dist`. **For distribution,
-the entire chain — GUI + both helpers — must re-sign with Developer ID and
-the DMG be notarized; SMAppService daemon registration fails on ad-hoc
-signatures.**
+Running discovery first and making the decision in a separate session is not
+the supported workflow.
 
-## Residual / known gaps
+## Onboarding and TCC
 
-- **Per-control LEDs & live device monitor**: engine-scoped v1 protocol has no
-  per-key live stream; UI shows static effective labels only.
-- **Onboarding deep-links**: the registration buttons only surface
-  `SMAppService` status; no per-service diagnostics beyond "needs approval".
-- **Trust list UI**: no dedicated window listing pinned/blocked devices —
-  pin/block happens reactively via the alert; CLI exposes the full list.
-- **Windows**: GUI is macOS-only (named-pipe transport is next); no parity
-  constraint on the Swift side.
+At launch, the GUI checks the bundled LaunchAgent and LaunchDaemon with
+`SMAppService`. If either is not enabled, it opens **Setup & Permissions…**.
+Registration is disabled unless the running bundle path is exactly
+`/Applications/HagibisMapping.app`; users are instructed to run `make install`
+and reopen that installed bundle.
+
+The setup window reports `notRegistered`, `enabled`, `requiresApproval`, and
+`notFound` states. Register buttons use the full bundled plist filenames. When
+approval is required, the window opens Login Items settings. TCC controls send
+`TccTriggerPrompt` to the agent for `accessibility` or `input_monitoring`, while
+Settings buttons open the corresponding Privacy panes. `TccStatus` supplies
+the granted/not-granted indicators, ensuring permission prompts apply to the
+agent process that performs input work.
+
+For unsigned development, the displayed guidance separates the services:
+
+- Bootstrap the bundled per-user agent plist from
+  `/Applications/HagibisMapping.app/Contents/Library/LaunchAgents/`.
+- Use `make daemon-bootstrap-dev` for the root development daemon, whose label
+  is `com.gabrielebaldassarre.override-hub.daemon.dev` and whose plist is the
+  separate `com.gabrielebaldassarre.override-hub.daemon.dev.plist`.
+- Use `make daemon-status-dev` to inspect that exact development service.
+
+The normal and development daemon targets boot out the opposite label and
+verify that both variants are not loaded together.
+
+## Build and Development Packaging
+
+`make gui` compiles `main.swift`, `AgentClient.swift`, and `Onboarding.swift`
+with Foundation, AppKit, and ServiceManagement. `Info.plist.in` supplies the
+bundle identifier `com.gabrielebaldassarre.override-hub`, menu-bar-only
+`LSUIElement`, generated version fields, icon name, and macOS 13 minimum.
+
+Release packaging is intentionally unavailable: `make dist` fails with a
+message directing developers to `make dist-dev`. That development-only target
+builds the agent and daemon, assembles the application and DMG, includes the
+normal and development launchd plists, and applies ad-hoc hardened-runtime
+signatures. These artifacts are local development packages, not distributable
+release artifacts. `make install` copies the resulting bundle to the required
+path `/Applications/HagibisMapping.app`.
+
+## Related
+
+- [IPC Protocol](../api/ipc-protocol.md)
+- [Daemon and Agent](./daemon-agent.md)
+- [CLI](../modules/cli.md)
+- [Getting Started](../getting-started.md)

@@ -1,6 +1,14 @@
 use super::keycode::{ConsumerBits, KeyCode};
 use super::report::{ConsumerReport, KeyboardReport, MediaKeysReport, Report};
 
+/// A keycode slot is usable only when it is non-zero and not one of the HID
+/// keyboard-page error indicators: 0x01 = ErrorRollOver (too many keys),
+/// 0x02 = POSTFail, 0x03 = ErrorUndefined. These are status codes, not keys,
+/// and must never reach the key mapper.
+fn is_valid_keycode(b: u8) -> bool {
+    b != 0 && !(0x01..=0x03).contains(&b)
+}
+
 /// Parse a raw HID input report buffer into a typed [`Report`].
 ///
 /// The buffer includes the report ID byte when present (Interface 2).
@@ -36,8 +44,9 @@ pub fn parse(data: &[u8], report_id: u32, _report_len: usize) -> Report {
                 let modifier = data[1];
                 let keycodes: Vec<KeyCode> = data[3..9]
                     .iter()
-                    .filter(|&&b| b != 0)
-                    .map(|&b| KeyCode(b))
+                    .copied()
+                    .filter(|&b| is_valid_keycode(b))
+                    .map(KeyCode)
                     .collect();
                 Report::Keyboard(KeyboardReport { modifier, keycodes })
             } else {
@@ -52,8 +61,9 @@ pub fn parse(data: &[u8], report_id: u32, _report_len: usize) -> Report {
                 let modifier = data[0];
                 let keycodes: Vec<KeyCode> = data[2..8]
                     .iter()
-                    .filter(|&&b| b != 0)
-                    .map(|&b| KeyCode(b))
+                    .copied()
+                    .filter(|&b| is_valid_keycode(b))
+                    .map(KeyCode)
                     .collect();
                 Report::Keyboard(KeyboardReport { modifier, keycodes })
             } else if data.len() >= 4 {
@@ -127,7 +137,7 @@ mod tests {
 
     #[test]
     fn if1_consumer_vol_up() {
-        let data = [0x01, 0x00, 0x00, 0x00];
+        let data = [ConsumerBits::VOL_UP, 0x00, 0x00, 0x00];
         if let Report::Consumer(c) = parse(&data, 0, 4) {
             assert!(c.bits.has_vol_up());
             assert!(!c.bits.has_vol_down());
@@ -138,7 +148,7 @@ mod tests {
 
     #[test]
     fn if1_consumer_mute() {
-        let data = [0x04, 0x00, 0x00, 0x00];
+        let data = [ConsumerBits::MUTE, 0x00, 0x00, 0x00];
         if let Report::Consumer(c) = parse(&data, 0, 4) {
             assert!(c.bits.has_mute());
         } else {
@@ -148,7 +158,7 @@ mod tests {
 
     #[test]
     fn if1_consumer_play_pause() {
-        let data = [0x40, 0x00, 0x00, 0x00];
+        let data = [ConsumerBits::PLAY, 0x00, 0x00, 0x00];
         if let Report::Consumer(c) = parse(&data, 0, 4) {
             assert!(c.bits.has_play_pause());
         } else {
@@ -242,6 +252,40 @@ mod tests {
             assert_eq!(kb.keycodes.len(), 6);
         } else {
             panic!("expected Keyboard with 6 keys");
+        }
+    }
+
+    // ── HID error/status codes are filtered out ──────────────────────────
+
+    #[test]
+    fn if0_keyboard_error_rollover_code_filtered() {
+        // All six slots filled with 0x01 (ErrorRollOver) → no keycodes.
+        let data = [0x00, 0x00, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01];
+        if let Report::Keyboard(kb) = parse(&data, 0, 8) {
+            assert!(kb.keycodes.is_empty());
+        } else {
+            panic!("expected Keyboard");
+        }
+    }
+
+    #[test]
+    fn if0_keyboard_postfail_and_undefined_filtered() {
+        // 0x02 (POSTFail) and 0x03 (ErrorUndefined) are status codes too.
+        let data = [0x00, 0x00, 0x02, 0x03, 0x0F, 0x00, 0x00, 0x00];
+        if let Report::Keyboard(kb) = parse(&data, 0, 8) {
+            assert_eq!(kb.keycodes, vec![KeyCode(0x0F)]);
+        } else {
+            panic!("expected Keyboard");
+        }
+    }
+
+    #[test]
+    fn if2_composite_error_codes_filtered() {
+        let data = [0x01, 0x00, 0x00, 0x01, 0x02, 0x03, 0x46, 0x00, 0x00, 0x00];
+        if let Report::Keyboard(kb) = parse(&data, 0x01, 10) {
+            assert_eq!(kb.keycodes, vec![KeyCode(0x46)]);
+        } else {
+            panic!("expected Keyboard");
         }
     }
 

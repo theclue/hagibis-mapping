@@ -15,9 +15,10 @@ pub const MAX_VERSION: usize = 64;
 pub const MAX_ERROR: usize = 256;
 pub const MAX_SEIZE_CONFIG: usize = 4096;
 pub const MAX_RAW_REPORT: usize = 4096;
-pub const MAX_MATCHES: usize = 8;
 pub const MAX_IDENTITY_STRING: usize = 256;
-pub const MAX_DISCOVERY_RESULTS: usize = MAX_MATCHES;
+// Single source of truth lives in protocol.rs; re-exported here because the
+// daemon and agent reference it as `xpc_schema::MAX_DISCOVERY_RESULTS`.
+pub use crate::protocol::MAX_DISCOVERY_RESULTS;
 pub const MAX_DISCOVERY_TTL_NS: u64 = 30_000_000_000;
 
 pub const TYPE_HELLO: &str = "hello";
@@ -575,22 +576,26 @@ fn discovery_identity(value: &Value) -> Result<(), ValidationError> {
             return Err(ValidationError::MissingKey(key));
         }
     }
-    let device_id = string(object.get("device_id").unwrap(), "device_id", 10)?;
+    let device_id = string(
+        object
+            .get("device_id")
+            .ok_or(ValidationError::MissingKey("device_id"))?,
+        "device_id",
+        10,
+    )?;
     if !canonical_device_id(device_id) {
         return Err(ValidationError::InvalidValue(
             "device_id is not canonical".into(),
         ));
     }
     for key in ["vid", "pid", "usage_page", "usage"] {
-        uint(
-            object.get(key).unwrap(),
-            key,
-            u16::MAX as u64,
-            ValueKind::UInt16,
-        )?;
+        let v = object.get(key).ok_or(ValidationError::MissingKey(key))?;
+        uint(v, key, u16::MAX as u64, ValueKind::UInt16)?;
     }
     let location = uint(
-        object.get("location").unwrap(),
+        object
+            .get("location")
+            .ok_or(ValidationError::MissingKey("location"))?,
         "location",
         u32::MAX as u64,
         ValueKind::UInt32,
@@ -601,7 +606,9 @@ fn discovery_identity(value: &Value) -> Result<(), ValidationError> {
         ));
     }
     string(
-        object.get("product").unwrap(),
+        object
+            .get("product")
+            .ok_or(ValidationError::MissingKey("product"))?,
         "product",
         MAX_IDENTITY_STRING,
     )?;
@@ -699,12 +706,8 @@ pub fn validate(value: &Value) -> Result<&'static MessageSchema, ValidationError
                 uint(v, field.name, u8::MAX as u64, field.kind)?;
             }
             ValueKind::BoolInt => {
-                let n = uint(v, field.name, 1, field.kind)?;
-                if n > 1 {
-                    return Err(ValidationError::InvalidValue(
-                        "boolean must be 0 or 1".into(),
-                    ));
-                }
+                // uint(.., max = 1) already rejects n > 1.
+                uint(v, field.name, 1, field.kind)?;
             }
             ValueKind::Bytes => {
                 let a = v.as_array().ok_or_else(|| ValidationError::WrongKind {
@@ -744,24 +747,61 @@ pub fn validate(value: &Value) -> Result<&'static MessageSchema, ValidationError
         ));
     }
     if name == TYPE_RAW_REPORT {
-        let location = object["location"].as_u64().unwrap();
-        if !raw_report_device_id_matches(object["device_id"].as_str().unwrap(), location as u32) {
+        let location = object
+            .get("location")
+            .ok_or(ValidationError::MissingKey("location"))?
+            .as_u64()
+            .ok_or_else(|| ValidationError::WrongKind {
+                key: "location".into(),
+                expected: ValueKind::UInt32,
+            })?;
+        let device_id = object
+            .get("device_id")
+            .ok_or(ValidationError::MissingKey("device_id"))?
+            .as_str()
+            .ok_or_else(|| ValidationError::WrongKind {
+                key: "device_id".into(),
+                expected: ValueKind::String,
+            })?;
+        if !raw_report_device_id_matches(device_id, location as u32) {
             return Err(ValidationError::InvalidValue(
                 "device_id does not match location".into(),
             ));
         }
-        if object["seq"].as_u64() == Some(0) {
+        let seq = object
+            .get("seq")
+            .ok_or(ValidationError::MissingKey("seq"))?
+            .as_u64()
+            .ok_or_else(|| ValidationError::WrongKind {
+                key: "seq".into(),
+                expected: ValueKind::UInt64,
+            })?;
+        if seq == 0 {
             return Err(ValidationError::InvalidValue("seq must be nonzero".into()));
         }
     }
     if matches!(name, TYPE_DISCOVER_REPLY | TYPE_DISCOVER_EVENT) {
-        let status = object["status"].as_str().unwrap();
+        let status = object
+            .get("status")
+            .ok_or(ValidationError::MissingKey("status"))?
+            .as_str()
+            .ok_or_else(|| ValidationError::WrongKind {
+                key: "status".into(),
+                expected: ValueKind::String,
+            })?;
         if !matches!(status, "complete" | "error" | "timeout") {
             return Err(ValidationError::InvalidValue(
                 "invalid discovery status".into(),
             ));
         }
-        let ttl = object["lease_ttl_ns"].as_u64().unwrap();
+        let ttl = object
+            .get("lease_ttl_ns")
+            .ok_or(ValidationError::MissingKey("lease_ttl_ns"))?
+            .as_u64()
+            .ok_or_else(|| ValidationError::WrongKind {
+                key: "lease_ttl_ns".into(),
+                expected: ValueKind::UInt64,
+            })?;
         if !(1..=MAX_DISCOVERY_TTL_NS).contains(&ttl) {
             return Err(ValidationError::InvalidValue(
                 "lease TTL out of range".into(),
@@ -790,6 +830,8 @@ pub fn validate(value: &Value) -> Result<&'static MessageSchema, ValidationError
                 ));
             }
         } else {
+            // The field loop above already rejected a non-array "results",
+            // so `results.is_some()` is equivalent to the key being present.
             if results.is_some() {
                 return Err(ValidationError::InvalidValue(
                     "failed discovery cannot contain results".into(),
@@ -798,21 +840,24 @@ pub fn validate(value: &Value) -> Result<&'static MessageSchema, ValidationError
             if !object.contains_key("error") {
                 return Err(ValidationError::MissingKey("error"));
             }
-            if object.keys().any(|key| matches!(key.as_str(), "results")) {
+        }
+    }
+    if matches!(name, TYPE_DISCOVER_REPLY | TYPE_DISCOVER_EVENT) {
+        for key in ["id", "discovery_id", "lease_id"] {
+            let n = object
+                .get(key)
+                .ok_or(ValidationError::MissingKey(key))?
+                .as_u64()
+                .ok_or_else(|| ValidationError::WrongKind {
+                    key: key.into(),
+                    expected: ValueKind::UInt64,
+                })?;
+            if n == 0 {
                 return Err(ValidationError::InvalidValue(
-                    "failed discovery cannot contain results".into(),
+                    "discovery IDs must be nonzero".into(),
                 ));
             }
         }
-    }
-    if matches!(name, TYPE_DISCOVER_REPLY | TYPE_DISCOVER_EVENT)
-        && ["id", "discovery_id", "lease_id"]
-            .iter()
-            .any(|key| object[*key].as_u64() == Some(0))
-    {
-        return Err(ValidationError::InvalidValue(
-            "discovery IDs must be nonzero".into(),
-        ));
     }
     if matches!(
         name,
@@ -844,7 +889,9 @@ mod tests {
     #[test]
     fn table_names_and_limits_are_authoritative() {
         assert_eq!(SCHEMAS.len(), 13);
-        assert_eq!(MAX_MATCHES, 8);
+        // MAX_DISCOVERY_RESULTS is defined once in protocol.rs and re-exported.
+        assert_eq!(MAX_DISCOVERY_RESULTS, 8);
+        assert_eq!(MAX_DISCOVERY_RESULTS, crate::protocol::MAX_DISCOVERY_RESULTS);
         assert!(bounded_config(&"x".repeat(MAX_SEIZE_CONFIG)));
         assert!(!bounded_config(&"x".repeat(MAX_SEIZE_CONFIG + 1)));
         assert!(bounded_raw_report(&vec![0; MAX_RAW_REPORT]));
@@ -942,5 +989,85 @@ mod tests {
         let mut results = vec![identity; MAX_DISCOVERY_RESULTS + 1];
         let value = serde_json::json!({"type":"discover_reply","id":1,"discovery_id":2,"lease_id":3,"lease_ttl_ns":4,"status":"complete","results":results});
         assert!(validate(&value).is_err());
+    }
+
+    #[test]
+    fn discovery_identity_missing_required_key_errors_without_panicking() {
+        let base = valid(
+            r#"{"device_id":"0x00000001","vid":1,"pid":2,"usage_page":3,"usage":4,"location":1,"product":"p"}"#,
+        );
+        for key in [
+            "device_id",
+            "vid",
+            "pid",
+            "usage_page",
+            "usage",
+            "location",
+            "product",
+        ] {
+            let mut v = base.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(
+                discovery_identity(&v).is_err(),
+                "missing {key} must produce an error, not a panic"
+            );
+        }
+    }
+
+    #[test]
+    fn raw_report_missing_or_wrong_kind_keys_error_without_panicking() {
+        let raw = valid(
+            r#"{"type":"raw_report","device_id":"0x00000001","vid":1,"pid":65535,"usage_page":1,"usage":1,"location":1,"product":"p","report_id":255,"seq":1,"ns_ts":1,"data":[0]}"#,
+        );
+        assert!(validate(&raw).is_ok());
+        for key in ["device_id", "location", "seq", "data"] {
+            let mut v = raw.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(
+                validate(&v).is_err(),
+                "raw_report missing {key} must error, not panic"
+            );
+        }
+        // Wrong-kind values must surface as validation errors, never panics.
+        let mut v = raw.clone();
+        v["location"] = Value::String("x".into());
+        assert!(matches!(
+            validate(&v),
+            Err(ValidationError::WrongKind { .. })
+        ));
+        let mut v = raw.clone();
+        v["seq"] = Value::Bool(true);
+        assert!(validate(&v).is_err());
+    }
+
+    #[test]
+    fn discover_reply_missing_keys_error_without_panicking() {
+        let base = valid(
+            r#"{"type":"discover_reply","id":1,"discovery_id":2,"lease_id":3,"lease_ttl_ns":4,"status":"complete","results":[{"device_id":"0x00000001","vid":1,"pid":2,"usage_page":3,"usage":4,"location":1,"product":"p"}]}"#,
+        );
+        assert!(validate(&base).is_ok());
+        for key in [
+            "type",
+            "id",
+            "discovery_id",
+            "lease_id",
+            "lease_ttl_ns",
+            "status",
+            "results",
+        ] {
+            let mut v = base.clone();
+            v.as_object_mut().unwrap().remove(key);
+            assert!(
+                validate(&v).is_err(),
+                "discover_reply missing {key} must error, not panic"
+            );
+        }
+        // Failed status without results must require an error message.
+        let mut v = base.clone();
+        v["status"] = Value::String("error".into());
+        v.as_object_mut().unwrap().remove("results");
+        assert!(validate(&v).is_err(), "error status requires error field");
+        v["error"] = Value::String("boom".into());
+        assert!(validate(&v).is_ok());
     }
 }

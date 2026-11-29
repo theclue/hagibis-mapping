@@ -32,7 +32,9 @@ impl Dispatcher {
         focused_app_id: Option<&str>,
         injector: &dyn Injector,
     ) -> Result<(), Error> {
-        let mapping = ConfigKeyMapper::resolve(config, focused_app_id);
+        // Hot path: borrowed from the config when no profile matches, so a
+        // HID report does not clone the whole mapping set.
+        let mapping = ConfigKeyMapper::resolve_ref(config, focused_app_id);
 
         match report {
             Report::Keyboard(kb) => {
@@ -137,7 +139,7 @@ mod tests {
         let mut dispatcher = Dispatcher::new();
 
         let report = Report::Consumer(crate::hid::ConsumerReport {
-            bits: ConsumerBits(0x01),
+            bits: ConsumerBits(ConsumerBits::VOL_UP),
         });
         dispatcher
             .dispatch(&report, &config, None, &injector)
@@ -219,5 +221,70 @@ mod tests {
         let result = dispatcher.dispatch(&play, &config, None, &injector);
 
         assert!(result.is_err());
+    }
+
+    #[test]
+    fn propagates_injector_error_from_consumer_edge() {
+        // Consumer fire errors propagate uniformly with the media path.
+        let injector = MockInjector::new();
+        injector.set_fail(true);
+        let config = config_with_default(default_with(|m| {
+            m.knob_cw = Some(media(0));
+        }));
+        let mut dispatcher = Dispatcher::new();
+
+        let report = Report::Consumer(crate::hid::ConsumerReport {
+            bits: ConsumerBits(ConsumerBits::VOL_UP),
+        });
+        let result = dispatcher.dispatch(&report, &config, None, &injector);
+
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn dispatch_with_matching_profile_uses_merged_mapping() {
+        use crate::config::types::Profile;
+        let injector = MockInjector::new();
+        let mut config = config_with_default(default_with(|m| {
+            m.knob_cw = Some(media(0));
+        }));
+        config.profiles.push(Profile {
+            app_id: "com.app.Term".into(),
+            app_name: "Term".into(),
+            mappings: ButtonMappingSet {
+                knob_cw: Some(media(7)),
+                knob_ccw: None,
+                knob_click: None,
+                play_pause: None,
+                button_top_left: None,
+                button_top_left_hold: None,
+                button_bottom_right: None,
+                button_bottom_right_hold: None,
+            },
+        });
+        let mut dispatcher = Dispatcher::new();
+
+        let report = Report::Consumer(crate::hid::ConsumerReport {
+            bits: ConsumerBits(ConsumerBits::VOL_UP),
+        });
+        dispatcher
+            .dispatch(&report, &config, Some("com.app.Term"), &injector)
+            .unwrap();
+        // Profile override wins over the default mapping.
+        assert_eq!(injector.calls(), vec![Call::Media { key_type: 7 }]);
+
+        // Without focus, the default mapping applies (release first so the
+        // rising edge fires again).
+        let injector2 = MockInjector::new();
+        let release = Report::Consumer(crate::hid::ConsumerReport {
+            bits: ConsumerBits(0),
+        });
+        dispatcher
+            .dispatch(&release, &config, Some("com.app.Term"), &injector2)
+            .unwrap();
+        dispatcher
+            .dispatch(&report, &config, None, &injector2)
+            .unwrap();
+        assert_eq!(injector2.calls(), vec![Call::Media { key_type: 0 }]);
     }
 }

@@ -1,8 +1,14 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the HagibisMapping GUI app bundle.
+
+  Deliberately EMPTY: the GUI is a pure client of hagibis-agent over the
+  Unix socket (plus SMAppService registration for the daemon) — it never
+  touches USB/IOKit, so com.apple.security.device.usb was removed. Only the
+  root daemon seizes HID devices, and root needs no entitlement for that.
+-->
 <plist version="1.0">
 <dict>
-    <key>com.apple.security.device.usb</key>
-    <true/>
 </dict>
 </plist>

@@ -1,90 +1,85 @@
 ---
 title: "External Dependencies"
-description: "Third-party crate dependencies and build-time tooling required by the project"
+description: "Rust crates, native platform links, and build targets used by Override Hub"
 category: "dependencies"
 source_files:
   - "Cargo.toml"
-  - "Cargo.toml.in"
+  - "Cargo.lock"
   - "build.rs"
+  - "Makefile.in"
 created: "2026-06-25"
-last_updated: "2026-06-25"
+last_updated: "2026-09-02"
 ---
 
 # External Dependencies
 
-The project maintains a deliberately minimal external dependency footprint. Platform-specific work (HID access, event injection, GUI introspection) is implemented entirely through raw FFI to OS frameworks rather than third-party crates.
+`Cargo.toml` is the source of truth for Rust package metadata, dependencies, crate outputs, and helper binaries. The former `Cargo.toml.in` template has been removed; configuration no longer generates the Cargo manifest. `Cargo.lock` records the resolved dependency graph. See [Getting Started](../getting-started.md) for the developer build workflow and [Architecture](../architecture.md) for the resulting runtime layout.
 
 ## Runtime Dependencies
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `serde` | 1 | Data model serialization/deserialization (derive feature) |
-| `serde_json` | 1 | JSON serialization for configuration files |
-| `toml` | 0.8 | TOML parsing for configuration files |
-| `ctrlc` | 3 | SIGINT (Ctrl+C) signal handler for graceful shutdown |
+| Crate | Manifest version | Resolved version | Purpose |
+|-------|------------------|------------------|---------|
+| `serde` | `1` with `derive` | 1.0.228 | Derives serialization and deserialization for project data models. |
+| `serde_json` | `1` | 1.0.150 | Encodes and decodes JSON, including the agent's client protocol. |
+| `toml` | `0.8` | 0.8.23 | Parses and serializes TOML configuration. |
+| `ctrlc` | `3` | 3.5.2 | Installs process shutdown handlers. |
+| `libc` | `0.2` | 0.2.186 | Exposes Unix process, filesystem, locking, terminal, and other C APIs used by the Rust runtime. |
+| `block2` | `0.6.2` | 0.6.2 | Supplies Objective-C block ABI types used by macOS XPC callbacks. |
+
+The serialization stack is `serde` plus `serde_json` and `toml`. Its transitive dependencies, including derive-macro and parser crates, are pinned by `Cargo.lock` rather than declared directly.
 
 ## Build Dependencies
 
-| Crate | Version | Purpose |
-|-------|---------|---------|
-| `cc` | 1 | C/Objective-C compiler wrapper, compiles `nsevent_helper.m` on macOS |
+| Crate | Scope | Resolved version | Purpose |
+|-------|-------|------------------|---------|
+| `cc` | All targets; used on macOS | 1.2.64 | Compiles `src/backend/macos/nsevent_helper.m` as the native `nsevent_helper` archive. |
+| `winresource` | `cfg(windows)` build dependency | 0.1.31 | Embeds an `asInvoker` UAC manifest and VERSIONINFO in Windows-targeted binaries. |
 
-## Dependency Rationale
+`build.rs` derives the Rust `APP_VERSION` in this order: non-empty `VERSION`, an exact Git tag with a leading `v` removed, then `CARGO_PKG_VERSION`. Windows resource compilation is selected using `CARGO_CFG_TARGET_OS`, so cross-target selection follows the Cargo target rather than the build-script host. Resource compilation failures produce a Cargo warning instead of failing the build.
 
-### serde + serde_json
+## Native Platform Links
 
-The configuration subsystem reads and writes device mapping definitions. `serde` provides the derive macro for turning Rust structs into serializable models, and `serde_json` handles the JSON wire format. These are the standard choices in the Rust ecosystem — no lighter-weight alternative exists that offers the same derive-based ergonomics for nested configuration structs.
+Platform backends use native operating-system APIs alongside the Rust crates. Their role in the wider backend abstraction is described on the [Backend](../modules/backend.md) page.
 
-### toml
+### macOS
 
-The primary application configuration file (`config.toml`) uses TOML as its format. The `toml` crate is the reference implementation in the Rust ecosystem, maintained by the same team that maintains `serde`.
+On macOS, `build.rs` links these frameworks into Rust outputs:
 
-### ctrlc
+| Framework | Build role |
+|-----------|------------|
+| `IOKit` | Native HID and device access used by the macOS backend. |
+| `CoreGraphics` | Native event and graphics APIs. |
+| `Foundation` | Foundation and Objective-C interoperability. |
+| `AppKit` | Application-level macOS APIs. |
 
-The daemon process needs to release USB device capture on shutdown so the device is not left in a seized state. `ctrlc` installs a signal handler for SIGINT that triggers the engine's teardown sequence. Alternatives considered and rejected:
+It also compiles the Objective-C NSEvent helper through `cc`. `block2` covers the Objective-C block ABI required by the XPC-facing Rust code. See [macOS Backend](../modules/backend-macos.md).
 
-- **Manual `libc::signal()` binding**: Equivalent in functionality but requires unsafe code and careful signal-safety reasoning that `ctrlc` encapsulates.
-- **`signal-hook`**: More feature-rich (multi-handler, arbitrary signal types) but heavier than needed for a single SIGINT handler.
+The Swift GUI is compiled separately with `swiftc` and links `Foundation`, `AppKit`, and `ServiceManagement`. It is now a pure socket client of `hagibis-agent`: it has no C shim and does **not** link the Rust static library. GUI operations travel through the documented [IPC protocol](../api/ipc-protocol.md).
 
-## Platform FFI (No Crate Dependency)
+### Windows
 
-All platform-specific hardware interaction is done through [raw FFI bindings](../modules/ffi.md) declared inline in the Rust source, with no wrapper crates.
+Windows FFI declares native links to `setupapi` and `hid`; the Rust toolchain supplies the normal `kernel32` and `user32` links. `winresource` adds executable metadata and an `asInvoker` manifest for Windows-targeted builds.
 
-### [macOS Frameworks](../modules/backend-macos.md)
+These dependencies allow the Windows internals to compile, but they do not indicate runtime support. The shipped Windows runtime is disabled: its mapping and suppression internals are not connected to an active agent/daemon runtime. See [Windows Backend](../modules/backend-windows.md).
 
-Linked in `build.rs` under `#[cfg(target_os = "macos")]`:
+## Crate Outputs and Build Targets
 
-| Framework | Used For |
-|-----------|----------|
-| `IOKit` | USB device discovery, matching, and capture via IO Kit's I/O registry |
-| `CoreGraphics` | Event injection (CGEventPost), display properties |
-| `Foundation` | Objective-C runtime bridging, NSString/NSArray wrappers |
-| `AppKit` | Accessibility permissions, application-level event taps |
+The library retains `lib`, `staticlib`, and `cdylib` crate types. The retained `staticlib` output is not part of the current Swift GUI build model.
 
-### [Windows Libraries](../modules/backend-windows.md)
+`Cargo.toml` defines two explicit helper binaries:
 
-Linked in `build.rs` under `#[cfg(target_os = "windows")]`:
+| Binary | Role |
+|--------|------|
+| `hagibis-daemon` | Privileged macOS launchd system daemon. |
+| `hagibis-agent` | Per-user macOS launchd agent and Unix-socket server. |
 
-| Library | Used For |
-|---------|----------|
-| `user32` | Window message loop, input simulation (SendInput) |
-| `kernel32` | Process/thread management, console control handlers |
-| `setupapi` | HID device enumeration (SetupDiGetClassDevs) |
-| `hid` | HID report descriptors, device path resolution (HidD_GetAttributes, HidD_GetHidGuid) |
+The generated Makefile exposes the following build paths:
 
-## Notable Absences
+- `build` runs Cargo with the configured flags.
+- `gui` compiles the standalone Swift executable on macOS.
+- `all` runs the Rust build and, when `swiftc` is available on macOS, the GUI build.
+- `dist-dev` runs `cargo build --release --bins`, packages `hagibis-agent` and `hagibis-daemon` under `Contents/Helpers`, installs their launchd property lists, applies ad-hoc hardened-runtime signatures, and creates a development DMG.
+- `dist` deliberately fails because release signing and notarization are deferred.
+- `check` and `test` run the Cargo test suite; `coverage` runs library-only `cargo llvm-cov` and excludes platform backend files.
 
-### No HID Crate
-
-The Rust ecosystem offers `hidapi` and `hid-rs` for cross-platform HID access. These were not used because:
-
-- **HIDAPI**: Wraps the C `hidapi` library, adding a native build dependency and potential linking issues. The project only needs basic device matching and capture, which `IOKit` (macOS) and `setupapi` + `hid` (Windows) provide with a small amount of unsafe FFI glue.
-- **hid-rs / rusb**: Heavier abstractions (USB transfer management, async) that are unnecessary for this project's synchronous device enumeration model.
-
-### No Event Injection Crate
-
-No crate wraps `CGEvent` creation or `SendInput` with the precision needed for Input Map overrides. The project creates synthetic events from scratch with specific field-level control (e.g., `CGEventSetIntegerValueField` for scroll wheel deltas) that no existing crate exposes.
-
-### No GUI / Accessibility Crate
-
-Window focus management and foreground application detection use direct `AppKit` calls (`NSWorkspace.shared.runningApplications`, `NSRunningApplication`) and CoreGraphics calls (`CGWindowListCopyWindowInfo`). No wrapper crate (e.g., `accesskit`) is imported because the scope is limited to reading the active application bundle identifier — not full accessibility tree traversal.
+The release profiles explicitly retain panic unwinding because daemon and engine cleanup rely on unwind-based safety paths.

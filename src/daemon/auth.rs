@@ -96,6 +96,41 @@ pub fn validate_peer_admission(
     })
 }
 
+/// Pure seam for re-validation: does a freshly captured identity still describe
+/// the same admitted peer? Kept separate from the FFI so tests can drive the
+/// comparison without a live connection.
+pub fn revalidate_identity(
+    expected: &PeerAdmissionIdentity,
+    actual: &PeerAdmissionIdentity,
+) -> Result<(), String> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err("peer executable identity changed since admission".into())
+    }
+}
+
+/// Re-validate an already-admitted peer before a privileged RPC: the live
+/// process must still be the same process instance (pid + start time + audit
+/// token) and must still execute the very same (descriptor-identical)
+/// executable — a peer that `exec`s another binary between RPCs loses its
+/// slot. This is the per-RPC counterpart of [`validate_peer_admission`]; when
+/// the deferred SecCode/Developer-ID admission lands in
+/// [`validate_peer_admission`], re-validation picks it up automatically.
+pub fn revalidate_peer_admission(
+    expected: PeerAdmissionIdentity,
+    pid: i32,
+    uid: u32,
+    audit_pid: i32,
+    audit_uid: u32,
+    path: &Path,
+    enabled: bool,
+) -> Result<PeerAdmissionIdentity, String> {
+    let actual = validate_peer_admission(pid, uid, audit_pid, audit_uid, path, enabled)?;
+    revalidate_identity(&expected, &actual)?;
+    Ok(actual)
+}
+
 #[cfg(not(target_os = "macos"))]
 fn current_process_snapshot(
     pid: i32,
@@ -490,5 +525,42 @@ mod tests {
         let mut changed = d;
         changed.inode += 1;
         assert!(validate_descriptor_identity(changed, d).is_err());
+    }
+
+    fn sample_identity() -> PeerAdmissionIdentity {
+        PeerAdmissionIdentity {
+            descriptor: DescriptorIdentity {
+                inode: 9,
+                device: 1,
+                uid: 0,
+                mode: 0o100755,
+                regular_executable: true,
+            },
+            process: ProcessSnapshot {
+                pid: 7,
+                uid: 501,
+                start_time: 9,
+                audit_pid: 7,
+                audit_uid: 501,
+            },
+        }
+    }
+
+    #[test]
+    fn revalidate_identity_accepts_the_admitted_peer_only() {
+        let expected = sample_identity();
+        assert!(revalidate_identity(&expected, &expected).is_ok());
+        // exec of another binary ⇒ different descriptor (inode) ⇒ reject.
+        let mut execed = expected;
+        execed.descriptor.inode += 1;
+        assert!(revalidate_identity(&expected, &execed).is_err());
+        // pid reuse (different process instance) ⇒ reject.
+        let mut reused = expected;
+        reused.process.start_time += 1;
+        assert!(revalidate_identity(&expected, &reused).is_err());
+        let mut other_pid = expected;
+        other_pid.process.pid += 1;
+        other_pid.process.audit_pid += 1;
+        assert!(revalidate_identity(&expected, &other_pid).is_err());
     }
 }

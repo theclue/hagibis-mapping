@@ -68,12 +68,15 @@ pub enum Command {
     LogTail {
         follow: bool,
     },
+    TrustList,
     /// Local-only: exits the panel loop; never encoded.
     Quit,
 }
 
-/// Build the wire `Request` for a CLI command.
-pub fn build_request(id: u64, cmd: &Command) -> Request {
+/// Build the wire `Request` for a CLI command. [`Command::Quit`] is local-only
+/// and has no wire representation, so it yields `None` — send sites must
+/// handle that instead of ever encoding Quit on the socket.
+pub fn build_request(id: u64, cmd: &Command) -> Option<Request> {
     let method = match cmd {
         Command::Hello => Method::Hello {
             version: CLIENT_PROTOCOL_VERSION.into(),
@@ -103,9 +106,11 @@ pub fn build_request(id: u64, cmd: &Command) -> Request {
             lease_token: lease_token.clone(),
         },
         Command::LogTail { follow } => Method::LogTail { follow: *follow },
-        Command::Quit => Method::EngineStatus, // unreachable: Quit is intercepted before send
+        Command::TrustList => Method::TrustList,
+        // Local-only (panel-loop exit): never encoded on the wire.
+        Command::Quit => return None,
     };
-    Request::new(id, method)
+    Some(Request::new(id, method))
 }
 
 /// Single-key bindings for the running panel (same spirit as the old
@@ -130,14 +135,28 @@ pub fn parse_line(line: &str) -> Result<Option<Frame>, serde_json::Error> {
 /// True when the agent's advertised protocol version is compatible (same
 /// major number — protocol.md: breaking changes bump the major).
 pub fn version_compatible(agent_version: &str) -> bool {
-    let client_major = CLIENT_PROTOCOL_VERSION.split('.').next().unwrap_or("1");
-    agent_version.split('.').next().unwrap_or("") == client_major
+    // The client constant is "1.0", so split_once always succeeds here and
+    // the major is taken from the constant itself — no hardcoded fallback
+    // (the old `unwrap_or("1")` arm was unreachable dead code).
+    let Some((client_major, _)) = CLIENT_PROTOCOL_VERSION.split_once('.') else {
+        return false;
+    };
+    agent_version.split('.').next().unwrap_or_default() == client_major
+}
+
+/// States the agent may legitimately report right after `EngineStart`:
+/// "running" (seize active) or "starting" (the reseize is still in flight).
+/// Only "error"/"stopped" (or an unknown value) are failures.
+fn engine_started_ok(state: Option<&str>) -> bool {
+    matches!(state, Some("running") | Some("starting"))
 }
 
 /// Explicit, non-interactive trust operations.  These are deliberately
 /// separate from the panel command set: a lease is valid only on this socket.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneShotCommand {
+    Simple(Command),
+
     Discover {
         config_index: usize,
         trust: Option<TrustAction>,
@@ -152,11 +171,20 @@ pub enum TrustAction {
 }
 
 pub fn parse_one_shot_args(args: &[String]) -> Result<OneShotCommand, String> {
-    if args.first().map(String::as_str) != Some("discover") {
-        return Err(
-            "usage: override-hub discover --config-index N [--pin|--block] [--identity-index N]"
-                .into(),
-        );
+    const USAGE: &str = "usage: override-hub <start|stop|status|trust|reload|config>\n\
+         \x20      override-hub discover --config-index N [--pin|--block] [--identity-index N]";
+    let Some(first) = args.first().map(String::as_str) else {
+        return Err(USAGE.into());
+    };
+    match first {
+        "start" => return Ok(OneShotCommand::Simple(Command::EngineStart)),
+        "stop" => return Ok(OneShotCommand::Simple(Command::EngineStop)),
+        "status" => return Ok(OneShotCommand::Simple(Command::EngineStatus)),
+        "trust" => return Ok(OneShotCommand::Simple(Command::TrustList)),
+        "reload" => return Ok(OneShotCommand::Simple(Command::ConfigReload)),
+        "config" => return Ok(OneShotCommand::Simple(Command::ConfigGet)),
+        "discover" => {}
+        _ => return Err(USAGE.into()),
     }
     let mut config_index = None;
     let mut trust = None;
@@ -353,6 +381,19 @@ pub fn merge_response(state: &mut UiState, cmd: &Command, resp: &Response) {
             }
         }
         Command::DeviceDiscover { .. } | Command::TrustPin { .. } | Command::TrustBlock { .. } => {}
+        Command::TrustList => {
+            if let Some(devices) = res.get("devices").and_then(|d| d.as_array()) {
+                state.status_msg = format!("dispositivi: {}", devices.len());
+                for d in devices {
+                    state.push_log(format!(
+                        "  {} trust={} pinned={}",
+                        d["device_id"].as_str().unwrap_or("?"),
+                        d["trust"].as_str().unwrap_or("?"),
+                        d["pinned"].as_bool().unwrap_or(false),
+                    ));
+                }
+            }
+        }
         Command::Quit => {}
     }
 }
@@ -484,7 +525,8 @@ pub fn render(state: &UiState, socket: &str) -> String {
 }
 
 /// Entry [`crate::run`] routes here: connect to the agent, hand-shake, paint.
-#[cfg(unix)]
+/// Transport: Unix socket on macOS/Unix, named pipe on Windows — same
+/// NDJSON 1.0 protocol either way.
 pub fn run() -> Result<(), Error> {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -494,40 +536,110 @@ pub fn run() -> Result<(), Error> {
     }
 }
 
-/// The agent transport is a Unix socket today (protocol.md: named pipes on
-/// Windows later), so the client only exists on Unix.
-#[cfg(not(unix))]
-pub fn run() -> Result<(), Error> {
-    Err(Error::Other(
-        "il client CLI richiede il trasporto socket Unix dell'agent (hagibis-agent, macOS)"
-            .to_string(),
-    ))
-}
+// ── Control-plane client: socket/pipe session + panel loop ──────────────────
 
-// ── Unix client: socket session + panel loop ────────────────────────────────
-
-#[cfg(unix)]
 mod client {
     use std::collections::HashMap;
+    #[cfg(unix)]
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::net::UnixStream;
-    use std::path::{Path, PathBuf};
+    #[cfg(unix)]
+    use std::path::Path;
+    #[cfg(all(test, unix))]
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::{Receiver, Sender};
     use std::thread::{self, JoinHandle};
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     use crate::error::Error;
-    use crate::protocol::{Frame, Response, StreamTransport, UnixLineTransport, encode};
+    use crate::protocol::{Frame, Response, StreamTransport, encode};
+    #[cfg(unix)]
+    use crate::protocol::UnixLineTransport as LineTransport;
+    #[cfg(windows)]
+    use crate::protocol::PipeLineTransport as LineTransport;
+    #[cfg(unix)]
     use crate::tui::{HIDE, SHOW};
     use serde_json::Value;
+
+    /// Human-readable control endpoint (for error messages).
+    fn endpoint_display() -> String {
+        #[cfg(unix)]
+        {
+            crate::paths::agent_endpoint().display().to_string()
+        }
+        #[cfg(windows)]
+        {
+            crate::paths::AGENT_PIPE_NAME.to_string()
+        }
+    }
+
+    /// Control endpoint: socket path on Unix, pipe name on Windows.
+    #[cfg(unix)]
+    type Endpoint = std::path::PathBuf;
+    #[cfg(windows)]
+    type Endpoint = &'static str;
+
+    fn agent_endpoint() -> Endpoint {
+        #[cfg(unix)]
+        {
+            crate::paths::agent_endpoint()
+        }
+        #[cfg(windows)]
+        {
+            crate::paths::AGENT_PIPE_NAME
+        }
+    }
+
+    /// Connect one line transport to the given endpoint.
+    fn connect_agent_at(ep: &Endpoint) -> std::io::Result<LineTransport> {
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(ep)?;
+            LineTransport::new(stream)
+        }
+        #[cfg(windows)]
+        {
+            LineTransport::connect(ep)
+        }
+    }
+
+    fn connect_agent() -> std::io::Result<LineTransport> {
+        connect_agent_at(&agent_endpoint())
+    }
+
+    /// Open three transports on one endpoint: sync (handshake), writer,
+    /// reader — the same underlying connection split for the session.
+    fn open_streams_at(ep: &Endpoint) -> std::io::Result<(LineTransport, LineTransport, LineTransport)> {
+        #[cfg(unix)]
+        {
+            let stream = UnixStream::connect(ep)?;
+            stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+            let sync = LineTransport::new(stream.try_clone()?)?;
+            let writer = LineTransport::new(stream.try_clone()?)?;
+            let reader = LineTransport::new(stream)?;
+            Ok((sync, writer, reader))
+        }
+        #[cfg(windows)]
+        {
+            let t = LineTransport::connect(ep)?;
+            let sync = t.duplicate()?;
+            let writer = t.duplicate()?;
+            Ok((sync, writer, t))
+        }
+    }
 
     use super::{
         CLIENT_PROTOCOL_VERSION, Command, DiscoverySelector, EXIT_DISCOVERY, EXIT_NO_AGENT,
         EXIT_PROTOCOL, EXIT_TRUST, EXIT_USAGE, OneShotCommand, TrustAction, UiState,
-        apply_notification, build_request, command_for_key, merge_response, parse_line, render,
-        version_compatible,
+        apply_notification, build_request, engine_started_ok, merge_response,
+        parse_line, render, version_compatible,
     };
+    #[cfg(unix)]
+    use super::command_for_key;
 
     const CLEAR: &str = "\x1b[2J";
     const HOME: &str = "\x1b[H";
@@ -548,7 +660,7 @@ mod client {
 
     /// A live agent session: writer half + push/response inbox.
     pub struct Session {
-        writer: UnixLineTransport,
+        writer: LineTransport,
         pub rx: Receiver<ClientMsg>,
         next_id: u64,
         _reader: JoinHandle<()>,
@@ -560,24 +672,18 @@ mod client {
         pub fn send(&mut self, cmd: &Command) -> std::io::Result<u64> {
             let id = self.next_id;
             self.next_id += 1;
-            let line = encode(&build_request(id, cmd))
+            let Some(request) = build_request(id, cmd) else {
+                // Quit is intercepted before dispatch; reaching this arm
+                // means a non-wire command slipped through — refuse to send.
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "command has no wire representation",
+                ));
+            };
+            let line = encode(&request)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             self.writer.send_line(&line)?;
             Ok(id)
-        }
-    }
-
-    /// Per-user socket path, resolved exactly like the agent binds it.
-    fn agent_socket_path() -> Option<PathBuf> {
-        #[cfg(target_os = "macos")]
-        {
-            Some(crate::agent::agent_dir().join("agent.sock"))
-        }
-        #[cfg(all(unix, not(target_os = "macos")))]
-        {
-            std::env::var("HOME")
-                .ok()
-                .map(|h| PathBuf::from(h).join(".config/override-hub/agent.sock"))
         }
     }
 
@@ -585,13 +691,19 @@ mod client {
     /// the reader thread exists). Blank lines and other frames are skipped;
     /// EOF is an error.
     fn rpc_sync(
-        t: &mut UnixLineTransport,
+        t: &mut LineTransport,
         id_gen: &mut u64,
         cmd: &Command,
     ) -> std::io::Result<Response> {
         let id = *id_gen;
         *id_gen += 1;
-        let line = encode(&build_request(id, cmd))
+        let Some(request) = build_request(id, cmd) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "command has no wire representation",
+            ));
+        };
+        let line = encode(&request)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         t.send_line(&line)?;
         loop {
@@ -649,12 +761,18 @@ mod client {
         let selector = DiscoverySelector {
             vid: number("vendor_id")?,
             pid: number("product_id")?,
-            usage_page: entry["usage_page"]
-                .as_u64()
-                .ok_or("config entry missing usage_page")? as u16,
-            usage: entry["usage"]
-                .as_u64()
-                .ok_or("config entry missing usage")? as u16,
+            usage_page: u16::try_from(
+                entry["usage_page"]
+                    .as_u64()
+                    .ok_or("config entry missing usage_page")?,
+            )
+            .map_err(|_| "config entry usage_page out of u16 range")?,
+            usage: u16::try_from(
+                entry["usage"]
+                    .as_u64()
+                    .ok_or("config entry missing usage")?,
+            )
+            .map_err(|_| "config entry usage out of u16 range")?,
         };
         selector.validate().map_err(str::to_string)?;
         Ok(selector)
@@ -670,22 +788,63 @@ mod client {
                 std::process::exit(EXIT_USAGE);
             }
         };
+        if let OneShotCommand::Simple(cmd) = command {
+            let mut transport = match connect_agent() {
+                Ok(t) => t,
+                Err(error) => {
+                    println!("{}", serde_json::json!({"error": error.to_string()}));
+                    std::process::exit(EXIT_NO_AGENT);
+                }
+            };
+            #[cfg(unix)]
+            let _ = transport.set_read_timeout(Some(Duration::from_secs(5)));
+            let mut id = 0;
+            let hello = rpc_sync(&mut transport, &mut id, &Command::Hello)
+                .unwrap_or_else(|e| {
+                    println!("{}", serde_json::json!({"error": format!("hello: {e}")}));
+                    std::process::exit(EXIT_PROTOCOL);
+                });
+            if let Some(err) = hello.error {
+                println!("{}", serde_json::json!({"error": err.msg}));
+                std::process::exit(EXIT_PROTOCOL);
+            }
+            let resp = rpc_sync(&mut transport, &mut id, &cmd).unwrap_or_else(|e| {
+                println!("{}", serde_json::json!({"error": e.to_string()}));
+                std::process::exit(EXIT_PROTOCOL);
+            });
+            match resp.error {
+                Some(err) => {
+                    println!("{}", serde_json::json!({"error": err.msg}));
+                    std::process::exit(EXIT_TRUST);
+                }
+                None => {
+                    println!("{}", serde_json::json!({"ok": true, "result": resp.result.unwrap_or(serde_json::Value::Null)}));
+                }
+            }
+            return Ok(());
+        }
         let OneShotCommand::Discover {
             config_index,
             trust,
             identity_index,
-        } = command;
-        let socket =
-            agent_socket_path().ok_or_else(|| Error::Other("impossible socket path".into()))?;
-        let stream = match UnixStream::connect(&socket) {
-            Ok(stream) => stream,
+        } = command
+        else {
+            unreachable!("Simple commands return early above")
+        };
+        // parse_one_shot_args enforces trust ⇔ identity_index; bound once here
+        // so the trust path below fails explicitly instead of unwrapping.
+        let identity_index = identity_index.ok_or_else(|| {
+            Error::Other("--identity-index is required with --pin or --block".to_string())
+        })?;
+        let mut transport = match connect_agent() {
+            Ok(t) => t,
             Err(error) => {
                 println!("{}", serde_json::json!({"error": error.to_string()}));
                 std::process::exit(EXIT_NO_AGENT);
             }
         };
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut transport = UnixLineTransport::new(stream)?;
+        #[cfg(unix)]
+        let _ = transport.set_read_timeout(Some(Duration::from_secs(5)));
         let mut id = 0;
         let fail = |code: i32, stage: &str, error: String| -> ! {
             println!(
@@ -731,12 +890,15 @@ mod client {
                 );
             }
         }
+        let discover_index = u32::try_from(config_index)
+            .map_err(|_| "config index out of u32 range".to_string())
+            .unwrap_or_else(|e| fail(EXIT_USAGE, "config", e));
         let discovered = rpc_sync(
             &mut transport,
             &mut id,
             &Command::DeviceDiscover {
                 selector,
-                index: config_index as u32,
+                index: discover_index,
             },
         )
         .unwrap_or_else(|e| fail(EXIT_DISCOVERY, "discover", e.to_string()));
@@ -751,7 +913,7 @@ mod client {
             );
             return Ok(());
         };
-        let selected = identity_index.unwrap();
+        let selected = identity_index;
         let identity = identities
             .as_array()
             .and_then(|items| items.get(selected))
@@ -777,11 +939,15 @@ mod client {
                 .unwrap_or_else(|e| fail(EXIT_PROTOCOL, "restart", e.to_string()));
             let started = response_result(started, "restart")
                 .unwrap_or_else(|e| fail(EXIT_PROTOCOL, "restart", e));
-            if started["state"].as_str() != Some("running") {
+            // Right after a reseize the agent may legitimately answer
+            // "starting" (seize not confirmed yet); only "error"/"stopped"
+            // (or an unknown state) are failures.
+            let restarted_state = started["state"].as_str();
+            if !engine_started_ok(restarted_state) {
                 fail(
                     EXIT_PROTOCOL,
                     "restart",
-                    "engine did not acknowledge running".into(),
+                    format!("engine did not acknowledge running/starting (got {restarted_state:?})"),
                 );
             }
         }
@@ -794,7 +960,7 @@ mod client {
 
     /// Read frames until EOF/tear, forwarding to the UI thread; EOF becomes a
     /// single `Closed` message so the loop can start the reconnect backoff.
-    fn reader_loop(mut t: UnixLineTransport, tx: Sender<ClientMsg>) {
+    fn reader_loop(mut t: LineTransport, tx: Sender<ClientMsg>) {
         loop {
             match t.read_line() {
                 Ok(Some(line)) => {
@@ -813,11 +979,13 @@ mod client {
     /// Connect + handshake (`Hello`, major-version gate, `LogTail{follow:true}`).
     /// The agent requires Hello as the very first frame (docs/protocol.md),
     /// hence the synchronous phase here before the reader thread starts.
-    pub fn open_session(path: &Path) -> Result<(Session, UiState), std::io::Error> {
-        let stream = UnixStream::connect(path)?;
-        // Bounded handshake, then back to blocking reads for the reader loop.
-        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let mut sync = UnixLineTransport::new(stream.try_clone()?)?;
+    pub fn open_session() -> Result<(Session, UiState), std::io::Error> {
+        open_session_at(&agent_endpoint())
+    }
+
+    fn open_session_at(ep: &Endpoint) -> Result<(Session, UiState), std::io::Error> {
+        // Bounded handshake on the sync half, then back to blocking reads.
+        let (mut sync, writer_t, reader_t) = open_streams_at(ep)?;
         let mut id_gen = 0u64;
 
         let hello = rpc_sync(&mut sync, &mut id_gen, &Command::Hello)?;
@@ -843,19 +1011,18 @@ mod client {
 
         // The timeout is socket-wide and shared with the clones: clear it so
         // the reader thread's blocking read never sees a WouldBlock.
-        stream.set_read_timeout(None)?;
+        #[cfg(unix)]
+        {
+            use crate::protocol::UnixLineTransport as ULT;
+            let _ = ULT::clear_timeouts(&sync);
+        }
         drop(sync);
 
         let (tx, rx) = std::sync::mpsc::channel();
-        // Clone the writer half *before* the reader closure takes `stream`.
-        let writer = UnixLineTransport::new(stream.try_clone()?)?;
+        let writer = writer_t;
         let reader = thread::Builder::new()
             .name("cli-rpc-reader".into())
-            .spawn(move || {
-                if let Ok(t) = UnixLineTransport::new(stream) {
-                    reader_loop(t, tx);
-                }
-            })?;
+            .spawn(move || reader_loop(reader_t, tx))?;
         Ok((
             Session {
                 writer,
@@ -868,10 +1035,12 @@ mod client {
     }
 
     /// Raw-mode stdin guard: restores the original termios on drop.
+    #[cfg(unix)]
     struct RawTerminal {
         original: libc::termios,
     }
 
+    #[cfg(unix)]
     impl RawTerminal {
         fn enable() -> Option<Self> {
             unsafe {
@@ -891,6 +1060,7 @@ mod client {
         }
     }
 
+    #[cfg(unix)]
     impl Drop for RawTerminal {
         fn drop(&mut self) {
             unsafe {
@@ -901,6 +1071,7 @@ mod client {
 
     /// Non-blocking single-key read; `timeout` doubles as the loop tick so
     /// key handling and redraw cadence share one `poll`.
+    #[cfg(unix)]
     fn read_key(timeout: Duration) -> Option<u8> {
         let ms = timeout.as_millis().min(i32::MAX as u128) as i32;
         let mut pfd = libc::pollfd {
@@ -965,26 +1136,111 @@ mod client {
             eprintln!("avviso: Ctrl+C non intercettabile ({e}) — usa 'q' o kill il processo");
         }
 
-        let socket = agent_socket_path().ok_or_else(|| {
-            Error::Other("impossibile risolvere il path del socket agent".to_string())
-        })?;
-        let socket_disp = socket.display().to_string();
+        let socket_disp = endpoint_display();
 
-        let (first, mut state) = match open_session(&socket) {
+        let (first, mut state) = match open_session() {
             Ok(s) => s,
             Err(e) => {
-                eprintln!(
-                    "Errore: agent non raggiungibile su {socket_disp}\n  \
-                     causa: {e}\n\n\
-                     L'agent ('hagibis-agent') non risulta in esecuzione. Avviarlo con:\n  \
+                #[cfg(unix)]
+                let hint = "L'agent ('hagibis-agent') non risulta in esecuzione. Avviarlo con:\n  \
                      hagibis-agent\n\
                      oppure, se installato come LaunchAgent:\n  \
                      launchctl bootstrap gui/$UID \\\n    \
-                     ~/Library/LaunchAgents/com.gabrielebaldassarre.override-hub.agent.plist"
-                );
+                     ~/Library/LaunchAgents/com.gabrielebaldassarre.override-hub.agent.plist";
+                #[cfg(windows)]
+                let hint = "L'agent ('hagibis-agent.exe') non risulta in esecuzione.\n  \
+                     Avviarlo con: hagibis-agent.exe\n\
+                     oppure eseguire scripts\\install.ps1 per l'avvio automatico al logon.";
+                eprintln!("Errore: agent non raggiungibile su {socket_disp}\n  causa: {e}\n\n{hint}");
                 std::process::exit(EXIT_NO_AGENT);
             }
         };
+        #[cfg(unix)]
+        return tui_loop(socket_disp, first, state);
+        #[cfg(windows)]
+        return line_loop(socket_disp, first, state);
+    }
+
+    /// Windows interactive loop: line-oriented commands on stdin (Windows
+    /// has no termios raw mode here); responses and pushes print as they
+    /// arrive. Commands: start stop status reload config trust quit.
+    #[cfg(windows)]
+    fn line_loop(socket_disp: String, first: Session, mut state: UiState) -> Result<(), Error> {
+        use std::io::BufRead;
+        let mut session = Some(first);
+        state.connected = true;
+        let mut pending: HashMap<u64, Command> = HashMap::new();
+        refresh(&mut session, &mut state, &mut pending);
+        println!("Hagibis Mapping — agent su {socket_disp}");
+        println!("Comandi: start | stop | status | reload | config | trust | quit");
+        let stdin = std::io::stdin();
+        loop {
+            // Drain pending frames first (non-blocking).
+            if let Some(s) = session.as_mut() {
+                while let Ok(msg) = s.rx.try_recv() {
+                    match msg {
+                        ClientMsg::Frame(Frame::Response(r)) => {
+                            if let Some(cmd) = pending.remove(&r.id) {
+                                merge_response(&mut state, &cmd, &r);
+                            }
+                            println!("{}", render(&state, &socket_disp));
+                        }
+                        ClientMsg::Frame(Frame::Notification(n)) => {
+                            apply_notification(&mut state, &n);
+                            println!("{}", render(&state, &socket_disp));
+                        }
+                        ClientMsg::Frame(Frame::Request(_)) => {}
+                        ClientMsg::Closed => {
+                            session = None;
+                            mark_disconnected(&mut state, &mut pending);
+                            break;
+                        }
+                    }
+                }
+            }
+            if session.is_none() {
+                match open_session() {
+                    Ok((s, mut fresh)) => {
+                        fresh.connected = true;
+                        state = fresh;
+                        session = Some(s);
+                        refresh(&mut session, &mut state, &mut pending);
+                    }
+                    Err(_) => {
+                        eprintln!("agent non raggiungibile su {socket_disp}; riprovo tra 2s");
+                        thread::sleep(Duration::from_secs(2));
+                        continue;
+                    }
+                }
+            }
+            print!("> ");
+            let _ = std::io::Write::flush(&mut std::io::stdout());
+            let mut line = String::new();
+            if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+                break Ok(());
+            }
+            let cmd = match line.trim().to_ascii_lowercase().as_str() {
+                "start" => Some(Command::EngineStart),
+                "stop" => Some(Command::EngineStop),
+                "status" => Some(Command::EngineStatus),
+                "reload" => Some(Command::ConfigReload),
+                "config" => Some(Command::ConfigGet),
+                "trust" => Some(Command::TrustList),
+                "quit" | "q" | "exit" => break Ok(()),
+                "" => None,
+                other => {
+                    eprintln!("comando sconosciuto: {other}");
+                    None
+                }
+            };
+            if let Some(cmd) = cmd {
+                dispatch(&mut session, &mut state, &mut pending, &cmd);
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn tui_loop(socket_disp: String, first: Session, mut state: UiState) -> Result<(), Error> {
         let mut session = Some(first);
         state.connected = true;
         let mut pending: HashMap<u64, Command> = HashMap::new();
@@ -1045,7 +1301,7 @@ mod client {
             // the mandatory Hello after any stream drop (protocol.md).
             if session.is_none() && running() && Instant::now() >= next_retry {
                 state.reconnect_attempt += 1;
-                match open_session(&socket) {
+                match open_session() {
                     Ok((s, mut fresh)) => {
                         fresh.connected = true;
                         fresh.mapping = state.mapping.clone();
@@ -1091,10 +1347,10 @@ mod client {
         result
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
-        use crate::protocol::{Event, Method, Notification};
+        use crate::protocol::{Event, Method, Notification, UnixLineTransport};
         use serde_json::{Value, json};
         use std::os::unix::net::{UnixListener, UnixStream as US};
         use std::sync::mpsc;
@@ -1109,6 +1365,27 @@ mod client {
             let ok = encode(&Frame::Response(Response::ok(req.id, result))).unwrap();
             t.send_line(&ok).unwrap();
             m
+        }
+
+        #[test]
+        fn one_shot_selector_rejects_out_of_range_numbers_instead_of_truncating() {
+            let entry = |usage_page: serde_json::Value, usage: serde_json::Value| {
+                json!({
+                    "device": {"seize": [{
+                        "vendor_id": "0x05AC", "product_id": "0x029C",
+                        "usage_page": usage_page, "usage": usage,
+                        "identity": {"trust": "pending"}
+                    }]}
+                })
+            };
+            // 0x10000 does not fit u16: error, not a truncating `as u16`.
+            let e = one_shot_selector(&entry(json!(0x10000), json!(1)), 0).unwrap_err();
+            assert!(e.contains("usage_page"), "{e}");
+            let e = one_shot_selector(&entry(json!(1), json!(70000)), 0).unwrap_err();
+            assert!(e.contains("usage"), "{e}");
+            // In-range values still parse.
+            let s = one_shot_selector(&entry(json!(0x000C), json!(0x0001)), 0).unwrap();
+            assert_eq!((s.vid, s.pid, s.usage_page, s.usage), (0x05AC, 0x029C, 0x0C, 1));
         }
 
         #[test]
@@ -1180,7 +1457,7 @@ mod client {
                     lease_token: "lease".into(),
                 },
             ] {
-                let wire = encode(&build_request(9, &command)).unwrap();
+                let wire = encode(&build_request(9, &command).unwrap()).unwrap();
                 assert!(wire.contains("0x0c76:0x1710:0x0001:0x0080:0x1234abcd"));
                 assert!(wire.contains("\"lease_token\":\"lease\""));
             }
@@ -1223,7 +1500,7 @@ mod client {
                 std::thread::sleep(Duration::from_millis(200));
             });
 
-            let (mut session, state) = open_session(&sock).unwrap();
+            let (mut session, state) = open_session_at(&sock).unwrap();
             assert_eq!(state.agent, "hagibis_hub_mapper test");
             assert_eq!(state.log_lines.len(), 1);
             assert_eq!(session.send(&Command::EngineStart).unwrap(), 2);
@@ -1248,7 +1525,7 @@ mod client {
                     Method::Hello { .. }
                 ));
             });
-            let e = match open_session(&sock) {
+            let e = match open_session_at(&sock) {
                 Err(e) => e,
                 Ok(_) => panic!("incompatible major must be rejected"),
             };
@@ -1259,7 +1536,7 @@ mod client {
 
         #[test]
         fn open_session_connect_error_when_no_socket() {
-            let r = open_session(Path::new("/tmp/definitely-not-hagibis.sock"));
+            let r = open_session_at(&PathBuf::from("/tmp/definitely-not-hagibis.sock"));
             assert!(r.is_err());
         }
 
@@ -1316,7 +1593,7 @@ mod client {
                 std::thread::sleep(Duration::from_millis(150));
                 drop(t);
             });
-            let (first, mut state) = open_session(&sock).unwrap();
+            let (first, mut state) = open_session_at(&sock).unwrap();
             state.connected = true;
             let mut session = Some(first);
             let mut pending = HashMap::new();
@@ -1358,41 +1635,55 @@ mod tests {
     #[test]
     fn build_request_maps_commands_to_wire_methods() {
         assert_eq!(
-            encode(&build_request(7, &Command::EngineStart)).unwrap(),
+            encode(&build_request(7, &Command::EngineStart).unwrap()).unwrap(),
             r#"{"id":7,"method":"EngineStart"}"#
         );
         assert_eq!(
-            encode(&build_request(8, &Command::EngineStop)).unwrap(),
+            encode(&build_request(8, &Command::EngineStop).unwrap()).unwrap(),
             r#"{"id":8,"method":"EngineStop"}"#
         );
         assert_eq!(
-            encode(&build_request(9, &Command::EngineStatus)).unwrap(),
+            encode(&build_request(9, &Command::EngineStatus).unwrap()).unwrap(),
             r#"{"id":9,"method":"EngineStatus"}"#
         );
         assert_eq!(
-            encode(&build_request(10, &Command::ConfigGet)).unwrap(),
+            encode(&build_request(10, &Command::ConfigGet).unwrap()).unwrap(),
             r#"{"id":10,"method":"ConfigGet"}"#
         );
         assert_eq!(
-            encode(&build_request(11, &Command::ConfigReload)).unwrap(),
+            encode(&build_request(11, &Command::ConfigReload).unwrap()).unwrap(),
             r#"{"id":11,"method":"ConfigReload"}"#
         );
         assert_eq!(
-            encode(&build_request(12, &Command::TccStatus)).unwrap(),
+            encode(&build_request(12, &Command::TccStatus).unwrap()).unwrap(),
             r#"{"id":12,"method":"TccStatus"}"#
         );
         assert_eq!(
-            encode(&build_request(13, &Command::LogTail { follow: true })).unwrap(),
+            encode(&build_request(13, &Command::LogTail { follow: true }).unwrap()).unwrap(),
             r#"{"id":13,"method":{"LogTail":{"follow":true}}}"#
         );
         assert_eq!(
-            encode(&build_request(4, &Command::LogTail { follow: false })).unwrap(),
+            encode(&build_request(4, &Command::LogTail { follow: false }).unwrap()).unwrap(),
             r#"{"id":4,"method":{"LogTail":{"follow":false}}}"#
         );
         assert_eq!(
-            encode(&build_request(0, &Command::Hello)).unwrap(),
+            encode(&build_request(0, &Command::Hello).unwrap()).unwrap(),
             format!(r#"{{"id":0,"method":{{"Hello":{{"version":"{CLIENT_PROTOCOL_VERSION}"}}}}}}"#)
         );
+        // Quit is local-only: it must be impossible to encode on the wire.
+        assert!(build_request(99, &Command::Quit).is_none());
+    }
+
+    #[test]
+    fn engine_start_accepts_running_or_starting_only() {
+        // After a reseize the agent may legitimately still be "starting";
+        // only error/stopped (or garbage) are failures.
+        assert!(engine_started_ok(Some("running")));
+        assert!(engine_started_ok(Some("starting")));
+        assert!(!engine_started_ok(Some("error")));
+        assert!(!engine_started_ok(Some("stopped")));
+        assert!(!engine_started_ok(Some("bogus")));
+        assert!(!engine_started_ok(None));
     }
 
     #[test]

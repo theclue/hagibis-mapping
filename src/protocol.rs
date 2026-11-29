@@ -220,6 +220,193 @@ pub fn read_message<T: DeserializeOwned>(t: &mut impl StreamTransport) -> io::Re
     }
 }
 
+/// [`StreamTransport`] over a Windows named pipe (byte mode), with newline
+/// buffering identical to [`UnixLineTransport`]. Used both by the agent's
+/// pipe server (one instance handle per client) and by CLI/GUI clients
+/// (`connect`). Frame bound: [`MAX_NDJSON_FRAME_LENGTH`].
+#[cfg(windows)]
+pub struct PipeLineTransport {
+    handle: crate::backend::windows::ffi::HANDLE,
+    buf: Vec<u8>,
+    pos: usize,
+}
+
+#[cfg(windows)]
+impl PipeLineTransport {
+    /// Wrap an already-connected server-side pipe instance handle.
+    pub fn from_handle(handle: crate::backend::windows::ffi::HANDLE) -> Self {
+        Self {
+            handle,
+            buf: Vec::new(),
+            pos: 0,
+        }
+    }
+
+    /// Client: open the agent pipe (`\\.\pipe\…`) for read/write.
+    pub fn connect(pipe_name: &str) -> io::Result<Self> {
+        use crate::backend::windows::ffi;
+        let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe {
+            ffi::CreateFileW(
+                wide.as_ptr(),
+                ffi::GENERIC_READ | ffi::GENERIC_WRITE,
+                0,
+                std::ptr::null_mut(),
+                ffi::OPEN_EXISTING,
+                ffi::FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            )
+        };
+        if h.is_null() || h == ffi::INVALID_HANDLE_VALUE {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self::from_handle(h))
+    }
+
+    /// Duplicate the underlying handle (reader/writer split per connection).
+    pub fn duplicate(&self) -> io::Result<Self> {
+        use crate::backend::windows::ffi;
+        let mut out: ffi::HANDLE = std::ptr::null_mut();
+        let ok = unsafe {
+            ffi::DuplicateHandle(
+                ffi::GetCurrentProcess(),
+                self.handle,
+                ffi::GetCurrentProcess(),
+                &mut out,
+                0,
+                0,
+                ffi::DUPLICATE_SAME_ACCESS,
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Self::from_handle(out))
+    }
+
+    /// Read more bytes from the pipe into the internal buffer.
+    /// `Ok(false)` = orderly EOF (client disconnected).
+    fn fill(&mut self) -> io::Result<bool> {
+        use crate::backend::windows::ffi;
+        let mut chunk = [0u8; 4096];
+        let mut read: ffi::DWORD = 0;
+        let ok = unsafe {
+            ffi::ReadFile(
+                self.handle,
+                chunk.as_mut_ptr() as *mut std::ffi::c_void,
+                chunk.len() as ffi::DWORD,
+                &mut read,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            let err = unsafe { ffi::GetLastError() };
+            if err == ffi::ERROR_BROKEN_PIPE || err == ffi::ERROR_NO_DATA {
+                return Ok(false);
+            }
+            return Err(io::Error::from_raw_os_error(err as i32));
+        }
+        if read == 0 {
+            return Ok(false);
+        }
+        self.buf.extend_from_slice(&chunk[..read as usize]);
+        Ok(true)
+    }
+}
+
+#[cfg(windows)]
+impl StreamTransport for PipeLineTransport {
+    fn send_line(&mut self, line: &str) -> io::Result<()> {
+        use crate::backend::windows::ffi;
+        let mut bytes = Vec::with_capacity(line.len() + 1);
+        bytes.extend_from_slice(line.as_bytes());
+        bytes.push(b'\n');
+        let mut written: ffi::DWORD = 0;
+        let ok = unsafe {
+            ffi::WriteFile(
+                self.handle,
+                bytes.as_ptr() as *const std::ffi::c_void,
+                bytes.len() as ffi::DWORD,
+                &mut written,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if written as usize != bytes.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "short write on named pipe",
+            ));
+        }
+        Ok(())
+    }
+
+    fn read_line(&mut self) -> io::Result<Option<String>> {
+        loop {
+            // Consume the buffered prefix first.
+            if self.pos < self.buf.len() {
+                if let Some(nl) = self.buf[self.pos..].iter().position(|&b| b == b'\n') {
+                    let end = self.pos + nl;
+                    let raw = String::from_utf8_lossy(&self.buf[self.pos..end]);
+                    self.pos = end + 1;
+                    let trimmed = raw.trim_end_matches(['\n', '\r']);
+                    if trimmed.trim().is_empty() {
+                        continue;
+                    }
+                    return Ok(Some(trimmed.to_string()));
+                }
+                if self.buf.len() - self.pos > MAX_NDJSON_FRAME_LENGTH {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "NDJSON frame exceeds maximum length",
+                    ));
+                }
+            }
+            // Compact and refill.
+            if self.pos > 0 {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
+            }
+            if self.buf.len() > MAX_NDJSON_FRAME_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "NDJSON frame exceeds maximum length",
+                ));
+            }
+            if !self.fill()? {
+                if self.pos < self.buf.len() {
+                    // Final unterminated line: deliver it if non-blank.
+                    let raw = String::from_utf8_lossy(&self.buf[self.pos..]);
+                    let trimmed = raw.trim_end_matches(['\n', '\r']);
+                    self.pos = self.buf.len();
+                    if trimmed.trim().is_empty() {
+                        return Ok(None);
+                    }
+                    return Ok(Some(trimmed.to_string()));
+                }
+                return Ok(None);
+            }
+        }
+    }
+}
+
+// A pipe HANDLE is a process-wide kernel object reference; moving the
+// transport between the reader and writer threads of one connection is safe.
+#[cfg(windows)]
+unsafe impl Send for PipeLineTransport {}
+
+#[cfg(windows)]
+impl Drop for PipeLineTransport {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { crate::backend::windows::ffi::CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
 /// [`StreamTransport`] over a connected `UnixStream` with newline buffering.
 #[cfg(unix)]
 pub struct UnixLineTransport {
@@ -264,44 +451,6 @@ impl DiscoverySelector {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub struct PinnedRuntimeSelector {
-    pub vid: u16,
-    pub pid: u16,
-    pub usage_page: u16,
-    pub usage: u16,
-    pub location: u32,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub product: Option<String>,
-}
-
-impl PinnedRuntimeSelector {
-    pub fn validate(&self) -> Result<(), &'static str> {
-        DiscoverySelector {
-            vid: self.vid,
-            pid: self.pid,
-            usage_page: self.usage_page,
-            usage: self.usage,
-        }
-        .validate()?;
-        if self.location == 0 {
-            return Err("pinned selector location must be nonzero");
-        }
-        if self.vid == 0x0c76 && self.pid == 0x1710 && self.product.is_none() {
-            return Err("pinned selector requires product for this device");
-        }
-        if self
-            .product
-            .as_ref()
-            .is_some_and(|product| product.is_empty() || product.len() > MAX_DISCOVERY_STRING)
-        {
-            return Err("pinned selector product out of range");
-        }
-        Ok(())
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct DeviceDiscoverRequest {
     pub selector: DiscoverySelector,
     pub index: u32,
@@ -330,6 +479,12 @@ pub struct DeviceIdentity {
     pub product: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial: Option<String>,
+    /// Windows only: SetupAPI container id of the physical device.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container_id: Option<String>,
+    /// Windows only: RawInput interface path being pinned.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub interface_id: Option<String>,
 }
 
 impl DeviceIdentity {
@@ -437,6 +592,13 @@ impl UnixLineTransport {
     pub fn set_read_timeout(&self, timeout: Option<std::time::Duration>) -> io::Result<()> {
         self.reader.get_ref().set_read_timeout(timeout)
     }
+
+    /// Clear read/write timeouts on the shared socket description (used
+    /// after the bounded handshake, before the blocking reader loop).
+    pub fn clear_timeouts(&self) -> io::Result<()> {
+        self.reader.get_ref().set_read_timeout(None)?;
+        self.writer.set_write_timeout(None)
+    }
 }
 
 #[cfg(unix)]
@@ -498,6 +660,16 @@ impl StreamTransport for UnixLineTransport {
 mod tests {
     use super::*;
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn protocol_consts_are_stable() {
+        // Wire-format constants: NDJSON_PROTOCOL is the single source of
+        // truth for the agent's PROTOCOL_VERSION; MAX_DISCOVERY_RESULTS is
+        // re-exported by xpc_schema.
+        assert_eq!(NDJSON_PROTOCOL, "1.0");
+        assert_eq!(MAX_DISCOVERY_RESULTS, 8);
+        assert_eq!(crate::agent::PROTOCOL_VERSION, NDJSON_PROTOCOL);
+    }
 
     #[test]
     fn request_roundtrip() {
@@ -565,46 +737,6 @@ mod tests {
         ] {
             assert!(decode::<Response>(line).is_err());
         }
-    }
-
-    #[test]
-    fn pinned_runtime_selector_requires_location_and_policy_product() {
-        let selector = PinnedRuntimeSelector {
-            vid: 1,
-            pid: 2,
-            usage_page: 3,
-            usage: 4,
-            location: 1,
-            product: None,
-        };
-        assert!(selector.validate().is_ok());
-        assert!(
-            PinnedRuntimeSelector {
-                location: 0,
-                ..selector.clone()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            PinnedRuntimeSelector {
-                vid: 0x0c76,
-                pid: 0x1710,
-                ..selector.clone()
-            }
-            .validate()
-            .is_err()
-        );
-        assert!(
-            PinnedRuntimeSelector {
-                vid: 0x0c76,
-                pid: 0x1710,
-                product: Some("hub".into()),
-                ..selector
-            }
-            .validate()
-            .is_ok()
-        );
     }
 
     #[test]

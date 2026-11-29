@@ -6,9 +6,23 @@ use hagibis_hub_mapper::config::TargetEvent;
 use hagibis_hub_mapper::config::manager;
 use hagibis_hub_mapper::engine::key_mapper::ConfigKeyMapper;
 
+/// Unique temp dir per test run: process id + nanosecond timestamp, so
+/// parallel test processes never collide on a fixed directory name.
+fn unique_temp_dir() -> std::path::PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    std::env::temp_dir().join(format!(
+        "override-hub-integration-{}-{}",
+        std::process::id(),
+        nanos
+    ))
+}
+
 #[test]
 fn end_to_end_config_roundtrip_and_resolve() {
-    let dir = std::env::temp_dir().join("override-hub-integration");
+    let dir = unique_temp_dir();
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.toml");

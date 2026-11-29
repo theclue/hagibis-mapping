@@ -22,6 +22,13 @@ path = "src/bin/hagibis-daemon.rs"
 name = "hagibis-agent"
 path = "src/bin/hagibis-agent.rs"
 
+# Windows tray GUI (hagibis-gui.exe): pure named-pipe client of the agent,
+# tray icon + menu + live monitor. The bin links on every platform but only
+# runs on Windows (stub main elsewhere).
+[[bin]]
+name = "hagibis-gui"
+path = "src/bin/hagibis-gui.rs"
+
 # The anti-zombie safety net (IOKitManager Drop + catch_unwind in the engine
 # thread + catch_unwind at the FFI boundary) all depend on unwinding. Pin it
 # explicitly so a future `panic = "abort"` cannot silently reintroduce the
@@ -40,7 +47,16 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"
 ctrlc = "3"
+
+# libc types are only referenced inside cfg(unix) code (fs security, peer
+# credentials, log locking) — keep it out of the Windows dependency graph.
+[target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Mach XPC / IOKit FFI blocks — macOS-only (used by src/daemon and
+# src/agent/xpc.rs, both cfg(target_os = "macos")). Kept out of the
+# Windows dependency graph so the crate cross-compiles for Windows.
+[target.'cfg(target_os = "macos")'.dependencies]
 block2 = "0.6.2"
 
 # Windows binary resources (UAC manifest + VERSIONINFO) — host build tooling,

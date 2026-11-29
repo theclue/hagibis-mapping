@@ -21,8 +21,10 @@ fn main() {
         embed_win_resources(&version);
     }
 
-    #[cfg(target_os = "macos")]
-    {
+    // Same runtime-target gate as the Windows resources above: build.rs
+    // runs on the HOST, so cfg!(target_os) would wrongly compile the
+    // Objective-C helper when cross-compiling for Windows from macOS.
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("macos") {
         println!("cargo:rustc-link-lib=framework=IOKit");
         println!("cargo:rustc-link-lib=framework=CoreGraphics");
         println!("cargo:rustc-link-lib=framework=Foundation");

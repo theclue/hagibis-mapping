@@ -189,8 +189,64 @@ pub const RIM_TYPEHID: u32 = 2;
 
 // ── GetRawInputDeviceInfo ────────────────────────────────────────────────
 
+pub const WM_RBUTTONUP: u32 = 0x0205;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
+pub const GW_CHILD: u32 = 5;
+
+#[cfg_attr(windows, link(name = "user32"))]
+unsafe extern "system" {
+    pub fn GetWindow(hWnd: HWND, uCmd: u32) -> HWND;
+}
+
 pub const RIDI_DEVICEINFO: u32 = 0x2000000B;
 pub const RIDI_DEVICENAME: u32 = 0x20000007;
+pub const RIDI_PREPARSEDDATA: u32 = 0x20000005;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct RAWINPUTDEVICELIST {
+    pub hDevice: HANDLE,
+    pub dwType: DWORD,
+}
+
+/// HIDP_CAPS layout (only Usage/UsagePage are read).
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct HIDP_CAPS {
+    pub Usage: WORD,
+    pub UsagePage: WORD,
+    pub InputReportByteLength: WORD,
+    pub OutputReportByteLength: WORD,
+    pub FeatureReportByteLength: WORD,
+    pub NumberLinkCollectionNodes: WORD,
+    pub NumberInputButtonCaps: WORD,
+    pub NumberInputValueCaps: WORD,
+    pub NumberInputDataIndices: WORD,
+    pub NumberOutputButtonCaps: WORD,
+    pub NumberOutputValueCaps: WORD,
+    pub NumberOutputDataIndices: WORD,
+    pub NumberFeatureButtonCaps: WORD,
+    pub NumberFeatureValueCaps: WORD,
+    pub NumberFeatureDataIndices: WORD,
+}
+
+#[cfg_attr(windows, link(name = "user32"))]
+unsafe extern "system" {
+    pub fn GetRawInputDeviceListW(
+        pRawInputDeviceList: *mut RAWINPUTDEVICELIST,
+        puiNumDevices: *mut u32,
+        cbSize: u32,
+    ) -> u32;
+}
+
+#[cfg_attr(windows, link(name = "hid"))]
+unsafe extern "system" {
+    /// NTSTATUS; 0 == STATUS_SUCCESS.
+    pub fn HidP_GetCaps(
+        PreparsedData: *const std::ffi::c_void,
+        Capabilities: *mut HIDP_CAPS,
+    ) -> i32;
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -643,3 +699,93 @@ pub const GUID_DEVINTERFACE_HID: GUID = GUID {
     data3: 0x11CF,
     data4: [0x88, 0xCB, 0x00, 0x11, 0x11, 0x00, 0x00, 0x30],
 };
+
+// ═══════════════════════════════════════════════════════════════════════════════
+// Named pipes + generic handle I/O (kernel32) — the Windows control plane
+// transport (replaces the macOS Unix socket; same NDJSON 1.0 protocol).
+// ═══════════════════════════════════════════════════════════════════════════════
+
+pub const PIPE_ACCESS_DUPLEX: DWORD = 0x0000_0003;
+pub const FILE_FLAG_FIRST_PIPE_INSTANCE: DWORD = 0x0008_0000;
+pub const PIPE_TYPE_BYTE: DWORD = 0x0000_0000;
+pub const PIPE_READMODE_BYTE: DWORD = 0x0000_0000;
+pub const PIPE_WAIT: DWORD = 0x0000_0000;
+pub const PIPE_UNLIMITED_INSTANCES: DWORD = 255;
+pub const FILE_ATTRIBUTE_NORMAL: DWORD = 0x0000_0080;
+pub const ERROR_FILE_NOT_FOUND: DWORD = 2;
+pub const ERROR_PIPE_BUSY: DWORD = 231;
+pub const ERROR_PIPE_CONNECTED: DWORD = 535;
+pub const ERROR_BROKEN_PIPE: DWORD = 109;
+pub const ERROR_NO_DATA: DWORD = 232;
+pub const SECURITY_DESCRIPTOR_REVISION: DWORD = 1;
+pub const DUPLICATE_SAME_ACCESS: DWORD = 0x0000_0002;
+pub const SYNCHRONIZE: DWORD = 0x0010_0000;
+pub const MUTEX_ALL_ACCESS: DWORD = 0x001F_0001;
+pub const WAIT_OBJECT_0: DWORD = 0;
+pub const WAIT_ABANDONED: DWORD = 0x0000_0080;
+pub const WAIT_TIMEOUT: DWORD = 0x0000_0102;
+pub const ERROR_ALREADY_EXISTS: DWORD = 183;
+pub const INFINITE: DWORD = 0xFFFF_FFFF;
+
+#[repr(C)]
+pub struct SECURITY_ATTRIBUTES {
+    pub nLength: DWORD,
+    pub lpSecurityDescriptor: *mut std::ffi::c_void,
+    pub bInheritHandle: BOOL,
+}
+
+unsafe extern "system" {
+    pub fn CreateNamedPipeW(
+        lpName: LPCWSTR,
+        dwOpenMode: DWORD,
+        dwPipeMode: DWORD,
+        nMaxInstances: DWORD,
+        nOutBufferSize: DWORD,
+        nInBufferSize: DWORD,
+        nDefaultTimeOut: DWORD,
+        lpSecurityAttributes: *mut SECURITY_ATTRIBUTES,
+    ) -> HANDLE;
+    pub fn ConnectNamedPipe(hNamedPipe: HANDLE, lpOverlapped: *mut std::ffi::c_void) -> BOOL;
+    pub fn DisconnectNamedPipe(hNamedPipe: HANDLE) -> BOOL;
+    pub fn ReadFile(
+        hFile: HANDLE,
+        lpBuffer: *mut std::ffi::c_void,
+        nNumberOfBytesToRead: DWORD,
+        lpNumberOfBytesRead: *mut DWORD,
+        lpOverlapped: *mut std::ffi::c_void,
+    ) -> BOOL;
+    pub fn WriteFile(
+        hFile: HANDLE,
+        lpBuffer: *const std::ffi::c_void,
+        nNumberOfBytesToWrite: DWORD,
+        lpNumberOfBytesWritten: *mut DWORD,
+        lpOverlapped: *mut std::ffi::c_void,
+    ) -> BOOL;
+    pub fn FlushFileBuffers(hFile: HANDLE) -> BOOL;
+    pub fn DuplicateHandle(
+        hSourceProcessHandle: HANDLE,
+        hSourceHandle: HANDLE,
+        hTargetProcessHandle: HANDLE,
+        lpTargetHandle: *mut HANDLE,
+        dwDesiredAccess: DWORD,
+        bInheritHandle: BOOL,
+        dwOptions: DWORD,
+    ) -> BOOL;
+    pub fn GetCurrentProcess() -> HANDLE;
+    pub fn CreateMutexW(
+        lpMutexAttributes: *mut SECURITY_ATTRIBUTES,
+        bInitialOwner: BOOL,
+        lpName: LPCWSTR,
+    ) -> HANDLE;
+    pub fn ReleaseMutex(hMutex: HANDLE) -> BOOL;
+    pub fn WaitForSingleObject(hHandle: HANDLE, dwMilliseconds: DWORD) -> DWORD;
+    pub fn Sleep(dwMilliseconds: DWORD);
+    // advapi32: SDDL string → SECURITY_DESCRIPTOR for the pipe ACL.
+    pub fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+        StringSecurityDescriptor: LPCWSTR,
+        StringSDRevision: DWORD,
+        SecurityDescriptor: *mut *mut std::ffi::c_void,
+        SecurityDescriptorSize: *mut DWORD,
+    ) -> BOOL;
+    pub fn LocalFree(hMem: HANDLE) -> HANDLE;
+}

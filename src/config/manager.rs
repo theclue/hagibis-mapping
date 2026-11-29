@@ -76,15 +76,9 @@ fn is_safe_file(file: &std::fs::File) -> bool {
             // file owned by the invoking (real) user — the privileged engine
             // is commonly launched with sudo while the config lives in the
             // console user's home directory.
-            unsafe extern "C" {
-                fn geteuid() -> u32;
-            }
-            unsafe extern "C" {
-                fn getuid() -> u32;
-            }
-            let euid = unsafe { geteuid() };
+            let euid = unsafe { libc::geteuid() };
             let uid = meta.uid();
-            if uid != euid && !(euid == 0 && uid == unsafe { getuid() }) {
+            if uid != euid && !(euid == 0 && uid == unsafe { libc::getuid() }) {
                 return false;
             }
             true
@@ -125,10 +119,10 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
 /// is held purely as a RAII guard; no locking semantics are implied.
 #[cfg(not(unix))]
 fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .create(true)
-        .open(path)
+    // Open the parent directory only — never create the config file as a
+    // side effect of taking the lock.
+    let dir = path.parent().unwrap_or(Path::new("."));
+    std::fs::OpenOptions::new().read(true).open(dir)
 }
 
 /// Open the config file for reading.
@@ -138,10 +132,9 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
 #[cfg(unix)]
 fn open_config_read(path: &Path) -> std::io::Result<std::fs::File> {
     use std::os::unix::fs::OpenOptionsExt;
-    const O_NOFOLLOW: i32 = 0x0100;
     std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(O_NOFOLLOW)
+        .custom_flags(libc::O_NOFOLLOW)
         .open(path)
 }
 
@@ -203,6 +196,9 @@ pub fn load_or_default(path: &Path) -> Config {
                 },
                 Err(e) => eprintln!("config read error ({}), regenerating", e),
             }
+            // The existing file could not be used: preserve it as a .bak before
+            // the defaults below overwrite the path.
+            backup_existing_config(path, &file);
             // fall through to regenerate defaults below
         }
         // Missing or unreadable — generate defaults below.
@@ -226,6 +222,49 @@ pub fn load_or_default(path: &Path) -> Config {
     }
 
     default_config()
+}
+
+/// Preserve an unreadable/invalid config file as `<file>.bak` next to it.
+///
+/// The rename only happens when the path still refers to the very file we
+/// opened and validated (dev/ino comparison against the open fd), closing
+/// the swap window between `open_config_read` and the rename; `rename(2)`
+/// itself operates on the directory entry, so a symlink at `path` is renamed
+/// as a link, never followed. Failures are non-fatal — the caller proceeds to
+/// write defaults regardless.
+#[cfg(unix)]
+fn backup_existing_config(path: &Path, file: &std::fs::File) {
+    use std::os::unix::fs::MetadataExt;
+    let (Ok(fd_meta), Ok(path_meta)) = (file.metadata(), std::fs::symlink_metadata(path)) else {
+        return;
+    };
+    if fd_meta.dev() != path_meta.dev() || fd_meta.ino() != path_meta.ino() {
+        return;
+    }
+    let bak = path.with_extension("toml.bak");
+    if let Err(e) = std::fs::rename(path, &bak) {
+        eprintln!(
+            "failed to back up invalid config to {} ({}), overwriting anyway",
+            bak.display(),
+            e
+        );
+    } else {
+        eprintln!("previous config saved to {}", bak.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn backup_existing_config(path: &Path, _file: &std::fs::File) {
+    let bak = path.with_extension("toml.bak");
+    if path.exists() {
+        if let Err(e) = std::fs::rename(path, &bak) {
+            eprintln!(
+                "failed to back up invalid config to {} ({}), overwriting anyway",
+                bak.display(),
+                e
+            );
+        }
+    }
 }
 
 /// Write `config` to `path` as TOML (used by GUI/config reload).
@@ -257,9 +296,6 @@ fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
     use std::os::fd::AsRawFd;
     use std::os::unix::fs::OpenOptionsExt;
 
-    const O_NOFOLLOW: i32 = 0x0100;
-    const O_EXCL: i32 = 0x0200;
-
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -270,7 +306,7 @@ fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
         let mut file = std::fs::OpenOptions::new()
             .write(true)
             .create(true)
-            .custom_flags(O_NOFOLLOW | O_EXCL)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_EXCL)
             .open(&tmp_path)?;
 
         file.write_all(content.as_bytes())?;
@@ -278,12 +314,8 @@ fn write_config_file(path: &Path, content: &str) -> std::io::Result<()> {
         file.sync_all()?;
 
         // fchmod on the open fd — no path-based TOCTOU.
-        // Declared inline to avoid pulling in the libc crate.
         let fd = file.as_raw_fd();
-        unsafe extern "C" {
-            fn fchmod(filedes: i32, mode: u16) -> i32;
-        }
-        if unsafe { fchmod(fd, 0o600) } == -1 {
+        if unsafe { libc::fchmod(fd, 0o600) } == -1 {
             return Err(std::io::Error::last_os_error());
         }
         drop(file);
@@ -697,7 +729,8 @@ product_id = "0x029C"
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("config.toml");
 
-        std::fs::write(&path, "this is {{{ not valid toml").unwrap();
+        let invalid = "this is {{{ not valid toml";
+        std::fs::write(&path, invalid).unwrap();
 
         // Must not panic; must return a valid default Config.
         let config = load_or_default(&path);
@@ -708,6 +741,15 @@ product_id = "0x029C"
         assert!(
             regenerated.contains("[default]"),
             "config should be regenerated with defaults"
+        );
+
+        // The original invalid file must be preserved as config.toml.bak.
+        let bak = dir.join("config.toml.bak");
+        assert!(bak.exists(), "invalid config should be backed up to .bak");
+        assert_eq!(
+            std::fs::read_to_string(&bak).unwrap(),
+            invalid,
+            ".bak must contain the original invalid content"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
