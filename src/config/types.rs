@@ -1151,6 +1151,8 @@ mod tests {
             serial = "SN9"
             location_id = "0x1"
             product = "UC-1102AG"
+            container_id = "{8a1c2f3e-1111-4c2d-9f01-5d6e7f8a9b0c}"
+            interface_id = "USB\\VID_05AC&PID_029C\\0000"
             trust = "pinned"
 
             [default]
