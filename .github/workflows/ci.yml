@@ -143,9 +143,10 @@ jobs:
           | macOS (macos-latest) | $mac |
           | Windows (windows-latest) | $win |
           Full lcov reports are attached as workflow artifacts (lcov-macos, lcov-windows)."
-          existing=$(gh pr view "$PR" --json comments --jq '.comments[] | select(.body | contains("<!-- coverage-report -->")) | .databaseId' | head -1)
+          # -R is required: this job has no checkout, so gh cannot infer the repo
+          existing=$(gh pr view "$PR" -R "$GITHUB_REPOSITORY" --json comments --jq '.comments[] | select(.body | contains("<!-- coverage-report -->")) | .databaseId' | head -1)
           if [ -n "$existing" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/comments/$existing" -f body="$body" --silent
           else
-            gh pr comment "$PR" --body "$body"
+            gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body "$body"
           fi
