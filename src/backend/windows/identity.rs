@@ -298,7 +298,7 @@ pub fn discover_hub_interfaces(
 
         let cb = std::mem::size_of::<ffi::RAWINPUTDEVICELIST>() as u32;
         let mut count = 0u32;
-        let r = ffi::GetRawInputDeviceListW(std::ptr::null_mut(), &mut count, cb);
+        let r = ffi::GetRawInputDeviceList(std::ptr::null_mut(), &mut count, cb);
         if r == u32::MAX || count == 0 {
             return Vec::new();
         }
@@ -309,7 +309,7 @@ pub fn discover_hub_interfaces(
             };
             count as usize
         ];
-        let got = ffi::GetRawInputDeviceListW(list.as_mut_ptr(), &mut count, cb);
+        let got = ffi::GetRawInputDeviceList(list.as_mut_ptr(), &mut count, cb);
         if got == u32::MAX {
             return Vec::new();
         }

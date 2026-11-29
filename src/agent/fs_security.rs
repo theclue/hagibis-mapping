@@ -254,12 +254,20 @@ impl Drop for InstanceLock {
 }
 
 /// Windows single-instance lock: a named mutex in the session-local
-/// (`Local\`) namespace. `ERROR_ALREADY_EXISTS` means another agent is
-/// running — the caller must treat that as fatal.
+/// (`Local\`) namespace, keyed by the agent directory (FNV-1a of the path).
+/// The real agent dir maps to a stable name, so single-instance semantics
+/// hold; tests using distinct temp dirs never contend with each other.
+/// `ERROR_ALREADY_EXISTS` means another agent is running — the caller must
+/// treat that as fatal.
 #[cfg(windows)]
-pub fn acquire_instance_lock(_dir: &std::path::Path) -> io::Result<InstanceLock> {
+pub fn acquire_instance_lock(dir: &std::path::Path) -> io::Result<InstanceLock> {
     use crate::backend::windows::ffi;
-    let name: Vec<u16> = "Local\\hagibis-override-hub-agent\0"
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in dir.to_string_lossy().as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let name: Vec<u16> = format!("Local\\hagibis-override-hub-agent-{:016x}\0", h)
         .encode_utf16()
         .collect();
     let handle = unsafe { ffi::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
