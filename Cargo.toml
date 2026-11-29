@@ -45,7 +45,7 @@ cc = "1"
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-toml = "0.8"
+toml = "1.1"
 ctrlc = "3"
 
 # libc types are only referenced inside cfg(unix) code (fs security, peer
