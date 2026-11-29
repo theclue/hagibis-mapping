@@ -24,7 +24,9 @@ jobs:
         env:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # No checkout in this job — gh cannot infer the repo, pass it explicitly.
+          GH_REPO: ${{ github.repository }}
         run: |
-          gh pr merge "$PR_NUMBER" --auto --squash \
+          gh pr merge "$PR_NUMBER" -R "$GH_REPO" --auto --squash \
             --body "Automated Dependabot bump — auto-merge armed; merges when the CI testsuite is green." \
-          || gh pr comment "$PR_NUMBER" --body "Could not arm auto-merge (auto-merge may be disabled on the repo or checks already failed) — needs manual review." 
+          || gh pr comment "$PR_NUMBER" -R "$GH_REPO" --body "Could not arm auto-merge (auto-merge may be disabled on the repo or checks already failed) — needs manual review."
