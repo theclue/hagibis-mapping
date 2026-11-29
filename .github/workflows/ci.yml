@@ -1,8 +1,12 @@
 name: CI
 
+# Test suite runs on EVERY pull request and on EVERY push to any branch
+# (main, dev, feature/*). Tag pushes do NOT match `branches`, so they never
+# start CI — packages are built only by the Release workflow on v[0-9]*
+# tags whose commit is reachable from the default branch (see release.yml).
 on:
   push:
-    branches: [dev, main]
+    branches: ['**']
   pull_request:
 
 jobs:
