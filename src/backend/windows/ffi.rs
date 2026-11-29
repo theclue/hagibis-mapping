@@ -74,6 +74,7 @@ pub struct INPUT {
 // user32
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#[cfg_attr(windows, link(name = "user32"))]
 unsafe extern "system" {
     pub fn SendInput(cInputs: u32, pInputs: *const INPUT, cbSize: i32) -> u32;
     pub fn GetForegroundWindow() -> HWND;
@@ -150,6 +151,8 @@ pub struct KBDLLHOOKSTRUCT {
 pub type HHOOK = isize;
 pub type HOOKPROC = unsafe extern "system" fn(code: i32, wParam: usize, lParam: isize) -> isize;
 
+#[cfg_attr(windows, link(name = "user32"))]
+#[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn SetWindowsHookExW(idHook: i32, lpfn: HOOKPROC, hmod: HANDLE, dwThreadId: u32) -> HHOOK;
     pub fn UnhookWindowsHookEx(hhk: HHOOK) -> BOOL;
@@ -232,7 +235,8 @@ pub struct HIDP_CAPS {
 
 #[cfg_attr(windows, link(name = "user32"))]
 unsafe extern "system" {
-    pub fn GetRawInputDeviceListW(
+    // The user32 export has no W suffix (RAWINPUTDEVICELIST carries no strings).
+    pub fn GetRawInputDeviceList(
         pRawInputDeviceList: *mut RAWINPUTDEVICELIST,
         puiNumDevices: *mut u32,
         cbSize: u32,
@@ -316,6 +320,7 @@ pub struct DEV_BROADCAST_DEVICEINTERFACE_W {
 // setupapi + hid are linked here (previously via build.rs) so the import
 // libraries are always available to the Windows backend. kernel32/user32 are
 // linked by default by the Rust toolchain and need no explicit attribute.
+#[cfg_attr(windows, link(name = "user32"))]
 #[cfg_attr(windows, link(name = "setupapi"))]
 #[cfg_attr(windows, link(name = "hid"))]
 unsafe extern "system" {
@@ -363,6 +368,7 @@ pub struct MSG {
 // kernel32
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn CloseHandle(hObject: HANDLE) -> BOOL;
     pub fn OpenProcess(dwDesiredAccess: DWORD, bInheritHandle: BOOL, dwProcessId: DWORD) -> HANDLE;
@@ -434,6 +440,7 @@ pub struct POINT {
 /// MONITOR_DEFAULTTOPRIMARY — returns the primary-monitor handle for any point.
 pub const MONITOR_DEFAULTTOPRIMARY: DWORD = 0x00000001;
 
+#[cfg_attr(windows, link(name = "user32"))]
 unsafe extern "system" {
     pub fn MonitorFromPoint(pt: POINT, dwFlags: DWORD) -> HMONITOR;
 }
@@ -495,6 +502,7 @@ pub const IOCTL_STORAGE_EJECT_MEDIA: DWORD = 0x002D_4808;
 
 pub const INVALID_HANDLE_VALUE: HANDLE = -1isize as HANDLE;
 
+#[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn GetLogicalDrives() -> DWORD;
     pub fn GetDriveTypeW(lpRootPathName: LPCWSTR) -> DWORD;
@@ -524,6 +532,7 @@ unsafe extern "system" {
 // Last-error reporting (kernel32)
 // ═══════════════════════════════════════════════════════════════════════════════
 
+#[cfg_attr(windows, link(name = "kernel32"))]
 unsafe extern "system" {
     pub fn GetLastError() -> DWORD;
 }
@@ -559,10 +568,6 @@ pub struct LUID_AND_ATTRIBUTES {
 pub struct TOKEN_PRIVILEGES {
     pub PrivilegeCount: DWORD,
     pub Privileges: [LUID_AND_ATTRIBUTES; 1],
-}
-
-unsafe extern "system" {
-    pub fn GetCurrentProcessToken() -> HANDLE;
 }
 
 #[cfg_attr(windows, link(name = "advapi32"))]
@@ -687,9 +692,15 @@ pub const SHTDN_REASON_MAJOR_OTHER: u32 = 0x00000000;
 pub const SHTDN_REASON_MINOR_OTHER: u32 = 0x00000000;
 pub const SHTDN_REASON_FLAG_PLANNED: u32 = 0x80000000;
 
+#[cfg_attr(windows, link(name = "user32"))]
 unsafe extern "system" {
     pub fn ExitWindowsEx(uFlags: u32, dwReason: u32) -> i32;
-    pub fn SetSuspendState(bHibernate: i32, bForce: i32, bWakeupEventsDisabled: i32) -> i32;
+}
+
+// powrprof.dll — BOOLEAN (1-byte) params and return, matching the C ABI.
+#[cfg_attr(windows, link(name = "powrprof"))]
+unsafe extern "system" {
+    pub fn SetSuspendState(bHibernate: bool, bForce: bool, bWakeupEventsDisabled: bool) -> bool;
 }
 
 // HID device interface GUID: {4D1E55B2-F16F-11CF-88CB-001111000030}
@@ -734,6 +745,8 @@ pub struct SECURITY_ATTRIBUTES {
     pub bInheritHandle: BOOL,
 }
 
+#[cfg_attr(windows, link(name = "kernel32"))]
+#[cfg_attr(windows, link(name = "advapi32"))]
 unsafe extern "system" {
     pub fn CreateNamedPipeW(
         lpName: LPCWSTR,
