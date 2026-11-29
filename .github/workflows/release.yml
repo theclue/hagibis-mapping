@@ -3,10 +3,12 @@ name: Release
 permissions:
   contents: write
 
+# Releases and packages are created ONLY on pushes of version-number tags
+# (v0.1.2, v1.0.0, …). Branch/PR pushes never publish anything.
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*'
 
 jobs:
   dist:
@@ -30,4 +32,47 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: gui/HagibisMapping-*.dmg
+          fail_on_unmatched_files: true
+
+  # Windows package: release .exe binaries + per-user install scripts as a
+  # zip asset on the same tag-triggered release. Runs on a Windows runner
+  # (MSVC linker + Windows SDK are preinstalled there).
+  windows-package:
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          export VERSION="${VERSION#v}"   # build.rs embeds APP_VERSION
+          cargo build --release --target x86_64-pc-windows-msvc --bins
+
+      - name: Stage Windows dist
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $stage = "dist\windows"
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
+          $bins = "target\x86_64-pc-windows-msvc\release"
+          foreach ($exe in 'hagibis-agent.exe','hagibis-daemon.exe','hagibis_hub_mapper.exe','hagibis-gui.exe') {
+            Copy-Item "$bins\$exe" "$stage\$exe"
+          }
+          Copy-Item scripts\install.ps1, scripts\uninstall.ps1, README.md "$stage\"
+          $zip = "dist\HagibisMapping-$ver-windows.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Write-Host "Created $zip"
+
+      - name: Upload Windows zip to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/HagibisMapping-*-windows.zip
           fail_on_unmatched_files: true
