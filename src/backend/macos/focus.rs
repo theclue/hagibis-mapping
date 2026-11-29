@@ -8,7 +8,9 @@ use super::ffi;
 pub struct NSWorkspaceFocus;
 
 impl NSWorkspaceFocus {
-    pub fn new() -> Self { Self }
+    pub fn new() -> Self {
+        Self
+    }
 }
 
 impl FocusQuery for NSWorkspaceFocus {

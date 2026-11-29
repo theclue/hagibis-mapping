@@ -1,0 +1,19 @@
+{
+  "folders": [
+    { "path": ".", "name": "📦 override-hub" },
+    { "path": "src/backend/macos", "name": "🍎 backend — macOS" },
+    { "path": "src/backend/windows", "name": "🪟 backend — Windows" },
+    { "path": "gui", "name": "🖥️ GUI — Swift" },
+    { "path": "src/config", "name": "⚙️ config" },
+    { "path": ".github/workflows", "name": "🤖 CI" },
+    { "path": "wiki", "name": "📖 wiki" }
+  ],
+  "settings": {
+    "rust-analyzer.checkOnSave": true,
+    "rust-analyzer.cargo.buildScripts.enable": true,
+    "files.exclude": {
+      "**/target": true
+    },
+    "coverage-gutters.lcovname": "lcov.info"
+  }
+}

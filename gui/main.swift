@@ -1,28 +1,15 @@
 import AppKit
 import Foundation
+import ServiceManagement
 
-@_silgen_name("hagibis_start") func hagibis_start() -> Int32
-@_silgen_name("hagibis_stop") func hagibis_stop()
-@_silgen_name("hagibis_is_running") func hagibis_is_running() -> Int32
-@_silgen_name("hagibis_status_json") func hagibis_status_json(_ buf: UnsafeMutablePointer<CChar>, _ size: Int32) -> Int32
-@_silgen_name("hagibis_config_json") func hagibis_config_json(_ buf: UnsafeMutablePointer<CChar>, _ size: Int32) -> Int32
-@_silgen_name("hagibis_save_config_json") func hagibis_save_config_json(_ json: UnsafePointer<CChar>) -> Int32
-@_silgen_name("hagibis_reload_config") func hagibis_reload_config() -> Int32
-@_silgen_name("hagibis_elevate") func hagibis_elevate(_ path: UnsafePointer<CChar>) -> Int32
-@_silgen_name("hagibis_log") func hagibis_log(_ level: Int32, _ cat: UnsafePointer<CChar>, _ msg: UnsafePointer<CChar>)
-
-if geteuid() != 0 {
-    if let execPath = Bundle.main.executablePath {
-        _ = execPath.withCString { hagibis_elevate($0) }
-    }
-    exit(0)
-}
+// The GUI is a pure client of the per-user hagibis-agent over the NDJSON
+// Unix-socket protocol (see docs/protocol.md): no in-process engine, no
+// elevation, no IOKit. AgentClient.swift owns the socket; Onboarding.swift
+// owns service registration / TCC setup.
 
 // ── Key capture text field ──────────────────────────────────────────────
 
 class KeyCaptureField: NSTextField {
-    var onKeyCombo: ((String) -> Void)?
-
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         interpret(event); return true
     }
@@ -54,7 +41,6 @@ class KeyCaptureField: NSTextField {
         else { return }
         let combo = parts.joined(separator: "+")
         stringValue = combo
-        onKeyCombo?(combo)
     }
 }
 
@@ -62,9 +48,19 @@ class KeyCaptureField: NSTextField {
 
 class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var statusItem: NSStatusItem!
-    var timer: Timer?
+    var fallbackTimer: Timer?
     var window: NSWindow?
     var editor: NSWindow?
+
+    // Agent client + last-known state (the engine lives in the agent now).
+    let client = AgentClient()
+    var connected = false
+    var engineState = "stopped"          // stopped | starting | running | error
+    var configCache: [String: Any] = [:] // from ConfigGet
+    var tccGranted: [String: Bool] = [:] // from TccStatus
+    var agentItem: NSMenuItem!, tccAccItem: NSMenuItem!, tccInputItem: NSMenuItem!
+    var onboarding: OnboardingController?
+    var didAutoStart = false
 
     var statusField: NSTextField!, appField: NSTextField!
     var btnTL: NSTextField!, btnTLh: NSTextField!, btnBR: NSTextField!, btnBRh: NSTextField!
@@ -92,88 +88,253 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let b = statusItem.button { b.title = "HM"; b.font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold) }
+        if let b = statusItem.button { b.title = "?HM"; b.font = .monospacedDigitSystemFont(ofSize: 12, weight: .bold) }
         let m = NSMenu()
-        let toggleMenuItem = NSMenuItem(title: "Stop", action: #selector(toggleEngine), keyEquivalent: "")
-        m.addItem(toggleMenuItem); m.addItem(.separator())
+        let toggleMenuItem = NSMenuItem(title: "Start", action: #selector(toggleEngine), keyEquivalent: "")
+        m.addItem(toggleMenuItem)
+        agentItem = NSMenuItem(title: "Agent: offline", action: nil, keyEquivalent: "")
+        agentItem.isEnabled = false
+        m.addItem(agentItem)
+        tccAccItem = NSMenuItem(title: "Accessibility: —", action: nil, keyEquivalent: "")
+        tccAccItem.isEnabled = false
+        m.addItem(tccAccItem)
+        tccInputItem = NSMenuItem(title: "Input Monitoring: —", action: nil, keyEquivalent: "")
+        tccInputItem.isEnabled = false
+        m.addItem(tccInputItem)
+        m.addItem(.separator())
         m.addItem(NSMenuItem(title: "Show Monitor", action: #selector(showWindow), keyEquivalent: ""))
+        m.addItem(NSMenuItem(title: "Setup & Permissions…", action: #selector(showSetup), keyEquivalent: ""))
         m.addItem(.separator())
         m.addItem(NSMenuItem(title: "About Hagibis Mapping", action: #selector(showAbout), keyEquivalent: ""))
         m.addItem(NSMenuItem(title: "Quit", action: #selector(quitApp), keyEquivalent: "q"))
         statusItem.menu = m
 
-        startEngine()
-        timer = Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in
-            self?.updateStatus()
+        client.onStateChange = { [weak self] st in self?.applyConnState(st) }
+        client.onReady = { [weak self] in self?.onAgentReady() }
+        client.onEvent = { [weak self] ev, payload in self?.handleAgentEvent(ev, payload) }
+        client.start()
+
+        // Engine state arrives via EngineStateChanged pushes; this slow tick
+        // is only a fallback poll + focused-app refresh for the monitor pills.
+        fallbackTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+            self?.fallbackTick()
         }
+
+        // First-run: if the agent/daemon services are not enabled, walk the
+        // user through registration + TCC instead of silently showing "?HM".
+        let a = SMAppService.agent(plistName: OnboardingController.agentPlist).status
+        let d = SMAppService.daemon(plistName: OnboardingController.daemonPlist).status
+        if a != .enabled || d != .enabled { showSetup() }
     }
+
+    @objc func showSetup() {
+        if onboarding == nil { onboarding = OnboardingController(appDelegate: self) }
+        onboarding?.show()
+    }
+
+// ── Engine control (RPC: EngineStart / EngineStop) ─────────────────────
 
     @objc func startEngine() {
-        if hagibis_start() != 0 { NSLog("[Hagibis Mapping] hagibis_start() failed") }
-        updateStatus()
-    }
-    @objc func stopEngine() { hagibis_stop(); updateStatus() }
-    @objc func toggleEngine() { if hagibis_is_running() != 0 { stopEngine() } else { startEngine() } }
-
-// ── Status polling ────────────────────────────────────────────────────
-
-    func updateStatus() {
-        var buf = [CChar](repeating: 0, count: 8192)
-        let len = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
-            guard let addr = ptr.baseAddress else { return 0 }
-            return hagibis_status_json(addr, 8192)
-        }
-        guard len > 0,
-              let json = String(bytes: Data(bytes: buf, count: Int(len)), encoding: .utf8),
-              let data = json.data(using: .utf8),
-              let s = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return }
-
-        let running = s["running"] as? Bool ?? false
-        let app     = s["focused_app_name"] as? String ?? "—"
-        let appId   = s["focused_app_id"] as? String ?? ""
-        let cons    = UInt8(truncatingIfNeeded: (s["consumer_sticky"] as? Int) ?? (s["consumer"] as? Int) ?? 0)
-        let keys: [UInt8] = (s["keyboard_keys"] as? [Int])?.map { UInt8(truncatingIfNeeded: $0) } ?? []
-        let lblTL   = s["btn_tl"] as? String ?? "—", lblTLh = s["btn_tl_hold"] as? String ?? "—"
-        let lblBR   = s["btn_br"] as? String ?? "—", lblBRh = s["btn_br_hold"] as? String ?? "—"
-        let lblCW   = s["knob_cw"] as? String ?? "—", lblCCW = s["knob_ccw"] as? String ?? "—"
-        let lblClick = s["knob_click"] as? String ?? "—", lblPlay = s["play_pause"] as? String ?? "—"
-        let enginePresent = s["engine_present"] as? Bool ?? false
-
-        let isOn = { (code: UInt8) -> Bool in keys.contains(code) }
-        let d = { (on: Bool) -> String in on ? "●" : "○" }
-
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            self.focusedAppId = appId
-            self.statusItem?.button?.title = running ? "●HM" : "○HM"
-            if let tmi = self.statusItem?.menu?.item(at: 0) {
-                tmi.title = enginePresent ? "Stop" : "Start"
+        client.call(.engineStart) { [weak self] res in
+            switch res {
+            case .success(let v):
+                if let r = JSONValue.decode(v, as: EngineStatusResult.self) { self?.applyEngineState(r.state) }
+            case .failure(let e):
+                NSLog("[gui] EngineStart failed: \(e.message)")
             }
-            self.statusField?.stringValue = running ? "● Running" : "○ Stopped"
-            self.appField?.stringValue = app
-
-            let tl = running ? lblTL : self.devTL, tl_h = running ? lblTLh : self.devTLh
-            let br = running ? lblBR : self.devBR, br_h = running ? lblBRh : self.devBRh
-            let cw = running ? lblCW : self.devCW, ccw = running ? lblCCW : self.devCCW
-            let click = running ? lblClick : self.devClick, play = running ? lblPlay : self.devPlay
-
-            self.btnTL?.stringValue = "\(d(isOn(0x0F))) \(tl)"
-            self.btnTL?.textColor = isOn(0x0F) ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.btnTLh?.stringValue = "\(d(isOn(0x14))) \(tl_h)"
-            self.btnTLh?.textColor = isOn(0x14) ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.btnBR?.stringValue = "\(d(isOn(0x46))) \(br)"
-            self.btnBR?.textColor = isOn(0x46) ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.btnBRh?.stringValue = "\(d(isOn(0x20))) \(br_h)"
-            self.btnBRh?.textColor = isOn(0x20) ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.knobCW?.stringValue = "\(d(cons & 0x01 != 0)) \(cw)"
-            self.knobCW?.textColor = cons & 0x01 != 0 ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.knobCCW?.stringValue = "\(d(cons & 0x02 != 0)) \(ccw)"
-            self.knobCCW?.textColor = cons & 0x02 != 0 ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.knobClick?.stringValue = "\(d(cons & 0x04 != 0)) \(click)"
-            self.knobClick?.textColor = cons & 0x04 != 0 ? .systemGreen : NSColor(white: 0.15, alpha: 1)
-            self.playField?.stringValue = "\(d(cons & 0x40 != 0)) \(play)"
-            self.playField?.textColor = cons & 0x40 != 0 ? .systemGreen : NSColor(white: 0.15, alpha: 1)
         }
+    }
+    @objc func stopEngine() {
+        client.call(.engineStop) { [weak self] res in
+            if case .success(let v) = res,
+               let r = JSONValue.decode(v, as: EngineStatusResult.self) { self?.applyEngineState(r.state) }
+        }
+    }
+    @objc func toggleEngine() {
+        if engineState == "running" || engineState == "starting" { stopEngine() } else { startEngine() }
+    }
+
+// ── Agent connection + status ───────────────────────────────────────────
+
+    func applyConnState(_ st: AgentClient.State) {
+        connected = (st == .ready)
+        agentItem?.title = "Agent: " + (st == .ready ? "connected" : st == .connecting ? "connecting…" : "offline")
+        if !connected { engineState = "stopped" }
+        refreshStatusVisuals()
+    }
+
+    func onAgentReady() {
+        // Initial snapshots; afterwards state flows through push events.
+        client.call(.engineStatus) { [weak self] res in
+            if case .success(let v) = res,
+               let r = JSONValue.decode(v, as: EngineStatusResult.self) { self?.applyEngineState(r.state) }
+        }
+        refreshConfig()
+        refreshTcc()
+        // follow=true arms LogLine notifications for the LogLine event.
+        client.call(.logTail(follow: true)) { _ in }
+        if !didAutoStart {            // preserve the old launch auto-start
+            didAutoStart = true
+            startEngine()
+        }
+    }
+
+    func handleAgentEvent(_ ev: AgentEvent, _ payload: JSONValue?) {
+        switch ev {
+        case .engineStateChanged:
+            if let p = decodePayload(payload, EngineStatePayload.self) { applyEngineState(p.state) }
+        case .deviceAttached:
+            if let p = decodePayload(payload, DeviceIdPayload.self) { NSLog("[agent] device attached: \(p.device_id)") }
+        case .deviceSeized:
+            if let p = decodePayload(payload, DeviceIdPayload.self) { NSLog("[agent] device seized: \(p.device_id)") }
+        case .deviceRejected:
+            if let p = decodePayload(payload, DeviceRejectedPayload.self) { NSLog("[agent] device rejected: \(p.device_id) (\(p.reason ?? "?"))") }
+        case .tccDenied:
+            if let p = decodePayload(payload, TccDeniedPayload.self) { NSLog("[agent] WARNING: action blocked, missing TCC permission: \(p.which)") }
+            refreshTcc()
+        case .configReloaded:
+            refreshConfig()
+        case .trustPinRequest:
+            if let p = decodePayload(payload, TrustPinRequestPayload.self) { promptTrust(deviceId: p.device_id, name: p.name) }
+        case .logLine:
+            if let p = decodePayload(payload, LogLinePayload.self) { NSLog("[agent][\(p.level)] \(p.line)") }
+        }
+    }
+
+    func decodePayload<T: Decodable>(_ payload: JSONValue?, _ type: T.Type) -> T? {
+        guard let payload else { return nil }
+        return JSONValue.decode(payload, as: type)
+    }
+
+    func applyEngineState(_ state: String) {
+        engineState = state
+        refreshStatusVisuals()
+    }
+
+    func refreshStatusVisuals() {
+        let running = connected && engineState == "running"
+        let dot = { (s: String) -> String in
+            if !self.connected { return "… Agent offline" }
+            switch s {
+            case "running":  return "● Running"
+            case "starting": return "◐ Starting"
+            case "error":    return "✕ Error"
+            default:         return "○ Stopped"
+            }
+        }
+        let title: String
+        if !connected { title = "?HM" }
+        else if running { title = "●HM" }
+        else if engineState == "error" { title = "!HM" }
+        else { title = "○HM" }
+        statusItem?.button?.title = title
+        if let tmi = statusItem?.menu?.item(at: 0) {
+            tmi.title = (engineState == "running" || engineState == "starting") ? "Stop" : "Start"
+        }
+        statusField?.stringValue = dot(engineState)
+        applyLabels()
+    }
+
+    // The live per-key LEDs of the old in-process status JSON have no agent
+    // equivalent (the protocol exposes engine/devices state only), so pills
+    // show the effective mapping for the current focus, resolved client-side
+    // from ConfigGet (focused-app profile > defaults > shipped defaults).
+    func applyLabels() {
+        guard window != nil else { return }
+        let pills: [(NSTextField?, String, String)] = [
+            (btnTL, "button_top_left", devTL),
+            (btnTLh, "button_top_left_hold", devTLh),
+            (btnBR, "button_bottom_right", devBR),
+            (btnBRh, "button_bottom_right_hold", devBRh),
+            (knobCW, "knob_cw", devCW),
+            (knobCCW, "knob_ccw", devCCW),
+            (knobClick, "knob_click", devClick),
+            (playField, "play_pause", devPlay),
+        ]
+        for (f, tag, dev) in pills {
+            f?.stringValue = "○ \(effectiveLabel(tag, dev))"
+            f?.textColor = NSColor(white: 0.15, alpha: 1)
+        }
+    }
+
+    func effectiveMapping(_ tag: String) -> [String: Any]? {
+        if !focusedAppId.isEmpty,
+           let profiles = configCache["profiles"] as? [[String: Any]],
+           let prof = profiles.first(where: { ($0["app_id"] as? String) == focusedAppId }),
+           let m = prof["mappings"] as? [String: Any],
+           let e = m[tag] as? [String: Any] {
+            return e
+        }
+        return (configCache["default"] as? [String: Any])?[tag] as? [String: Any]
+    }
+
+    func effectiveLabel(_ tag: String, _ fallback: String) -> String {
+        guard let evt = effectiveMapping(tag) else { return fallback }
+        if let l = evt["label"] as? String, !l.isEmpty { return l }
+        switch evt["type"] as? String {
+        case "Keyboard":
+            if let b = evt["binding"] as? String, !b.isEmpty { return b }
+        case "MediaKey":
+            if let kt = exactUInt8Value(evt["key_type"]),
+               let mk = mediaKeys.first(where: { $0.keyType == kt }) {
+                return mk.label
+            }
+        case "MouseClick":
+            if let btn = exactUInt8Value(evt["button"]),
+               let mg = mouseGestures.first(where: { $0.type == "MouseClick" && $0.btn == btn }) {
+                return mg.label
+            }
+        case "MouseScroll":
+            if let dy = exactDoubleValue(evt["dy"]),
+               let mg = mouseGestures.first(where: { $0.type == "MouseScroll" && ($0.dy > 0) == (dy > 0) }) {
+                return mg.label
+            }
+        default: break
+        }
+        return fallback
+    }
+
+    func fallbackTick() {
+        if connected {
+            client.call(.engineStatus) { [weak self] res in
+                if case .success(let v) = res,
+                   let r = JSONValue.decode(v, as: EngineStatusResult.self) { self?.applyEngineState(r.state) }
+            }
+        }
+        refreshFocusedApp()
+    }
+
+    // Focused app is tracked locally (NSWorkspace) — the agent protocol does
+    // not carry a focus field. Keep the previous value while our own windows
+    // are frontmost so the per-app profile highlight doesn't flicker away.
+    func refreshFocusedApp() {
+        let app = NSWorkspace.shared.frontmostApplication
+        if app?.bundleIdentifier != Bundle.main.bundleIdentifier {
+            focusedAppId = app?.bundleIdentifier ?? ""
+            appField?.stringValue = app?.localizedName ?? "—"
+        }
+        refreshStatusVisuals()
+    }
+
+    func refreshTcc() {
+        client.call(.tccStatus) { [weak self] res in
+            guard let self, case .success(let v) = res,
+                  let r = JSONValue.decode(v, as: TccStatusResult.self) else { return }
+            self.tccGranted = Dictionary(uniqueKeysWithValues: r.entries.map { ($0.name, $0.granted) })
+            let name = { (k: String) in self.tccGranted[k] == true ? "●" : "○" }
+            self.tccAccItem?.title = "Accessibility: \(name("accessibility"))"
+            self.tccInputItem?.title = "Input Monitoring: \(name("input_monitoring"))"
+            self.onboarding?.updateTCC(self.tccGranted)
+        }
+    }
+
+    func promptTrust(deviceId: String, name: String) {
+        let alert = NSAlert()
+        alert.messageText = "Device pending trust"
+        alert.informativeText = "\(name) (\(deviceId)) requested exclusive access.\n\nThis interface cannot approve or block devices. The device remains Pending and no trust action occurred. Use the development CLI to discover it:\n./target/debug/hagibis_hub_mapper discover --config-index N\n\nTo make a trust decision, include it in the same combined invocation/session (do not run discovery and the decision as separate sessions):\n./target/debug/hagibis_hub_mapper discover --config-index N --pin --identity-index M\nor\n./target/debug/hagibis_hub_mapper discover --config-index N --block --identity-index M\n\nReplace N with the config index and M with the observed identity index. See README.md, “Explicit discovery and trust,” for the workflow."
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        _ = alert.runModal()
     }
 
 // ── Monitor window ───────────────────────────────────────────────────
@@ -183,6 +344,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.setActivationPolicy(.regular)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        refreshFocusedApp()
     }
 
     func makePill(_ xf: Double, _ yf: Double, _ ra: Bool, _ w: CGFloat, _ tag: String,
@@ -212,7 +374,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                          styleMask: [.titled, .closable, .miniaturizable],
                          backing: .buffered, defer: false)
         w.title = "Hagibis Mapping"; w.center(); w.isReleasedWhenClosed = false; w.delegate = self
-        let cv = w.contentView!
+        guard let cv = w.contentView else { return }
         let iv = NSImageView(frame: NSRect(x: 20, y: 60, width: dispW, height: imgDH))
         iv.imageScaling = .scaleProportionallyUpOrDown
         if let rp = Bundle.main.resourcePath { iv.image = NSImage(contentsOfFile: rp + "/hub.png") }
@@ -271,7 +433,12 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.orderFrontStandardAboutPanel(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
-    @objc func quitApp() { timer?.invalidate(); timer = nil; hagibis_stop(); NSApp.terminate(nil) }
+    @objc func quitApp() {
+        fallbackTimer?.invalidate(); fallbackTimer = nil
+        // Quitting the GUI leaves the engine running in the agent on purpose.
+        client.stop()
+        NSApp.terminate(nil)
+    }
     func windowShouldClose(_ s: NSWindow) -> Bool { s.orderOut(nil); NSApp.setActivationPolicy(.accessory); return false }
 }
 
@@ -280,29 +447,47 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
 extension AppDelegate {
 
     func myLog(_ level: Int32, _ cat: String, _ msg: String) {
-        cat.withCString { cCat in msg.withCString { cMsg in hagibis_log(level, cCat, cMsg) } }
-    }
-    func readConfig() -> [String: Any]? {
-        var buf = [CChar](repeating: 0, count: 65536)
-        let len = buf.withUnsafeMutableBufferPointer { ptr -> Int32 in
-            guard let addr = ptr.baseAddress else { return 0 }
-            return hagibis_config_json(addr, 65536)
+        // Local console only — the shared engine log lives in the agent
+        // (surfaced here via LogTail/LogLine pushes, see handleAgentEvent).
+        // `level` mirrors the Rust LogLevel ordinals (Error=0 … Debug=3).
+        let tag: String = switch level {
+        case 0: "ERROR"
+        case 1: "WARN"
+        case 2: "INFO"
+        case 3: "DEBUG"
+        default: "L\(level)"
         }
-        guard len > 0,
-              let json = String(bytes: Data(bytes: buf, count: Int(len)), encoding: .utf8),
-              let data = json.data(using: .utf8),
-              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
-        else { return nil }
-        return obj
+        NSLog("[gui][\(tag)][\(cat)] \(msg)")
     }
 
-    func writeConfig(_ dict: [String: Any]) -> Bool {
-        guard let data = try? JSONSerialization.data(withJSONObject: dict, options: []),
-              let json = String(data: data, encoding: .utf8)
-        else { return false }
-        let ok = json.withCString { ptr in hagibis_save_config_json(ptr) } == 0
-        if ok { _ = hagibis_reload_config() }
-        return ok
+    // ConfigGet is async over the socket; the UI reads the cache, which is
+    // refreshed on connect, after saves, and on every ConfigReloaded push.
+    func readConfig() -> [String: Any]? {
+        configCache.isEmpty ? nil : configCache
+    }
+
+    func refreshConfig() {
+        client.call(.configGet) { [weak self] res in
+            guard let self, case .success(let v) = res else { return }
+            self.configCache = v.asConfig
+            self.applyLabels()
+        }
+    }
+
+    func saveConfig(_ dict: [String: Any], completion: @escaping (Bool, String?) -> Void) {
+        client.call(.configSave(json: JSONValue(any: dict))) { [weak self] res in
+            guard let self else { return }
+            switch res {
+            case .success:
+                self.configCache = dict
+                // Mirror the old save+reload pair; the ConfigReloaded push
+                // refreshes the authoritative cache from disk right after.
+                self.client.call(.configReload) { _ in }
+                completion(true, nil)
+            case .failure(let e):
+                completion(false, e.message)
+            }
+        }
     }
 
     func openApps() -> [(String, String)] {
@@ -337,10 +522,13 @@ extension AppDelegate {
 struct MediaKeyItem { let label: String; let keyType: UInt8 }
 struct MouseItem { let label: String; let type: String; let btn: UInt8; let dx: Double; let dy: Double }
 
+// Only media keys supported by BOTH platforms are offered. macOS
+// inject_media_key accepts 0,1,7,16; Windows accepts 0,1,7,16,17,18.
+// Brightness+/− and Eject are macOS-only system events and are excluded
+// here so a binding saved on macOS does not silently fail on Windows.
 let mediaKeys: [MediaKeyItem] = [
     MediaKeyItem(label: "Vol+", keyType: 0), MediaKeyItem(label: "Vol−", keyType: 1), MediaKeyItem(label: "Mute", keyType: 7),
-    MediaKeyItem(label: "Play/Pause", keyType: 16), MediaKeyItem(label: "Next Track", keyType: 17), MediaKeyItem(label: "Previous Track", keyType: 18),
-    MediaKeyItem(label: "Brightness+", keyType: 2), MediaKeyItem(label: "Brightness−", keyType: 3), MediaKeyItem(label: "Eject", keyType: 14),
+    MediaKeyItem(label: "Play/Pause", keyType: 16),
 ]
 
 let mouseGestures: [MouseItem] = [
@@ -354,8 +542,29 @@ let mouseGestures: [MouseItem] = [
 extension AppDelegate {
 
     func openEditor() {
+        guard !edKey.isEmpty else { return }
+        // Fetch a fresh ConfigGet before showing the editor (old behaviour:
+        // the editor always started from the live config on disk).
+        client.call(.configGet) { [weak self] res in
+            guard let self else { return }
+            switch res {
+            case .success(let v):
+                self.configCache = v.asConfig
+                self.buildEditor()
+            case .failure(let e):
+                let alert = NSAlert()
+                alert.messageText = "Agent unavailable"
+                alert.informativeText = e.message
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    func buildEditor() {
         edConfig = readConfig() ?? [:]
         guard !edConfig.isEmpty, !edKey.isEmpty else { return }
+        refreshFocusedApp()
 
         let winW: CGFloat = 420, winH: CGFloat = 360
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: winW, height: winH),
@@ -363,7 +572,7 @@ extension AppDelegate {
                            backing: .buffered, defer: false)
         win.title = "Edit Binding"
         win.center(); win.isReleasedWhenClosed = false
-        let cv = win.contentView!
+        guard let cv = win.contentView else { return }
 
         // App dropdown
         let appLbl = NSTextField(labelWithString: "Application:")
@@ -529,8 +738,8 @@ extension AppDelegate {
             edKeyField.isEnabled = false
             edMediaDropdown.isEnabled = true
             edMouseDropdown.isEnabled = false
-            if let kt = evt["key_type"] as? Int,
-               let idx = mediaKeys.firstIndex(where: { $0.keyType == UInt8(truncatingIfNeeded: kt) }) {
+            if let kt = exactUInt8Value(evt["key_type"]),
+               let idx = mediaKeys.firstIndex(where: { $0.keyType == kt }) {
                 edMediaDropdown.selectItem(at: idx)
             }
         } else if type == "MouseClick" || type == "MouseScroll" {
@@ -538,11 +747,11 @@ extension AppDelegate {
             edKeyField.isEnabled = false
             edMediaDropdown.isEnabled = false
             edMouseDropdown.isEnabled = true
-            if type == "MouseClick", let btn = evt["button"] as? Int {
-                if let idx = mouseGestures.firstIndex(where: { $0.btn == UInt8(truncatingIfNeeded: btn) }) {
+            if type == "MouseClick", let btn = exactUInt8Value(evt["button"]) {
+                if let idx = mouseGestures.firstIndex(where: { $0.btn == btn }) {
                     edMouseDropdown.selectItem(at: idx)
                 }
-            } else if type == "MouseScroll", let dy = evt["dy"] as? Double {
+            } else if type == "MouseScroll", let dy = exactDoubleValue(evt["dy"]) {
                 if dy > 0, let idx = mouseGestures.firstIndex(where: { $0.label == "Scroll Up" }) { edMouseDropdown.selectItem(at: idx) }
                 else if dy < 0, let idx = mouseGestures.firstIndex(where: { $0.label == "Scroll Down" }) { edMouseDropdown.selectItem(at: idx) }
             }
@@ -593,8 +802,11 @@ extension AppDelegate {
                     profiles[idx]["mappings"] = m
                 }
             } else {
+                // We are in this branch only because chosenAppId != nil; still
+                // avoid the force unwrap.
+                guard let chosenAppId else { closeEditor(); return }
                 let newProfile: [String: Any] = [
-                    "app_id": chosenAppId!,
+                    "app_id": chosenAppId,
                     "app_name": chosenAppName,
                     "mappings": [edKey: evt],
                 ]
@@ -604,8 +816,18 @@ extension AppDelegate {
         }
 
         myLog(2, "editor", "saving key=\(edKey) app=\(chosenAppName) type=\(edCurType)")
-        _ = writeConfig(edConfig)
-        closeEditor()
+        saveConfig(edConfig) { [weak self] ok, msg in
+            guard let self else { return }
+            if ok {
+                self.closeEditor()
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "Save failed"
+                alert.informativeText = "The configuration could not be written: \(msg ?? "unknown error")"
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
     }
 }
 

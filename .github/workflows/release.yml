@@ -3,13 +3,44 @@ name: Release
 permissions:
   contents: write
 
+# Releases and packages are created ONLY on pushes of version-number tags
+# (v0.1.2, v1.0.0, …) AND only when the tagged commit is reachable from the
+# default branch (main) — the branch Dependabot acts on. A tag pushed from
+# any other branch (dev, feature/*) triggers the workflow but the gate job
+# skips the packaging jobs, so no release/package is produced.
 on:
   push:
     tags:
-      - 'v*'
+      - 'v[0-9]*'
 
 jobs:
+  # Gate: is the tagged commit on the default branch (main)?
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history: needed for merge-base below
+
+      - id: check
+        shell: bash
+        run: |
+          DEFAULT_BRANCH="${{ github.event.repository.default_branch }}"
+          git fetch --no-tags origin "$DEFAULT_BRANCH"
+          TAG_COMMIT="$(git rev-parse "${{ github.ref }}^{commit}")"
+          if git merge-base --is-ancestor "$TAG_COMMIT" FETCH_HEAD; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "tag ${{ github.ref_name }} ($TAG_COMMIT) is on $DEFAULT_BRANCH — packaging proceeds"
+          else
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::tag ${{ github.ref_name }} is NOT on $DEFAULT_BRANCH — no package/release will be created (packages are main-only)"
+          fi
+
   dist:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
     runs-on: macos-latest
 
     steps:
@@ -30,4 +61,49 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           files: gui/HagibisMapping-*.dmg
+          fail_on_unmatched_files: true
+
+  # Windows package: release .exe binaries + per-user install scripts as a
+  # zip asset on the same tag-triggered release. Runs on a Windows runner
+  # (MSVC linker + Windows SDK are preinstalled there).
+  windows-package:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Build release binaries
+        shell: bash
+        env:
+          VERSION: ${{ github.ref_name }}
+        run: |
+          export VERSION="${VERSION#v}"   # build.rs embeds APP_VERSION
+          cargo build --release --target x86_64-pc-windows-msvc --bins
+
+      - name: Stage Windows dist
+        shell: pwsh
+        run: |
+          $ver = "${{ github.ref_name }}".TrimStart('v')
+          $stage = "dist\windows"
+          New-Item -ItemType Directory -Force -Path $stage, "dist" | Out-Null
+          $bins = "target\x86_64-pc-windows-msvc\release"
+          foreach ($exe in 'hagibis-agent.exe','hagibis-daemon.exe','hagibis_hub_mapper.exe','hagibis-gui.exe') {
+            Copy-Item "$bins\$exe" "$stage\$exe"
+          }
+          Copy-Item scripts\install.ps1, scripts\uninstall.ps1, README.md "$stage\"
+          $zip = "dist\HagibisMapping-$ver-windows.zip"
+          Compress-Archive -Path "$stage\*" -DestinationPath $zip -Force
+          Write-Host "Created $zip"
+
+      - name: Upload Windows zip to release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/HagibisMapping-*-windows.zip
           fail_on_unmatched_files: true

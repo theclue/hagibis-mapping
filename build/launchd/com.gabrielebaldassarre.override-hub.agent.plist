@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  hagibis per-user input-mapping agent (Aqua session LaunchAgent).
+
+  Runs as the console user in the GUI (Aqua) session — required for the
+  WindowServer connection the CGEvent injection / NSWorkspace focus paths
+  need (NSApplicationLoad in agent::run) and for TCC prompts to surface.
+  Talks to the system daemon via the Mach service
+  com.gabrielebaldassarre.override-hub.daemon; owns config.toml, hagibis.log
+  and the control socket ~/Library/Application Support/override-hub/agent.sock.
+
+  Install (development):
+     1. Run `make install`; this builds and copies the dev bundle to
+        /Applications/HagibisMapping.app.
+     2. Load (as the console user, NOT via sudo):
+          launchctl bootstrap gui/$UID <this file>
+        Unload:
+          launchctl bootout gui/$UID/com.gabrielebaldassarre.override-hub.agent
+     3. Status:       launchctl print gui/$UID/com.gabrielebaldassarre.override-hub.agent
+-->
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.gabrielebaldassarre.override-hub.agent</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/HagibisMapping.app/Contents/Helpers/hagibis-agent</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <!-- Aqua = the user's GUI login session; never load in a pure SSH ("Background") session. -->
+    <key>LimitLoadToSessionType</key>
+    <string>Aqua</string>
+</dict>
+</plist>

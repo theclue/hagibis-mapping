@@ -1,0 +1,151 @@
+name: CI
+
+# Test suite runs on EVERY pull request and on EVERY push to any branch
+# (main, dev, feature/*). Tag pushes do NOT match `branches`, so they never
+# start CI — packages are built only by the Release workflow on v[0-9]*
+# tags whose commit is reachable from the default branch (see release.yml).
+on:
+  push:
+    branches: ['**']
+  pull_request:
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        # NOTE: ubuntu is intentionally NOT in the matrix. The crate has no
+        # Linux backend — src/backend only defines `macos` and `windows`
+        # modules, and the engine/CLI select the backend with
+        # `#[cfg(target_os = ...)]`, so the crate does not compile on Linux.
+        os: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build
+        run: cargo build
+
+      # Explicit bins check: hagibis-daemon + hagibis-agent + CLI are what
+      # make dist ships (cargo build --release --bins) — fail loudly here.
+      - name: Build bins
+        run: cargo build --bins
+
+      - name: Test
+        run: cargo test
+
+  # ── Code coverage ────────────────────────────────────────────────────────
+  # cargo-llvm-cov produces lcov; each OS covers the backend it can compile
+  # (macOS runner → macos backend, Windows runner → windows backend). Reports
+  # are uploaded as artifacts, summarised in the step summary, and commented
+  # on PRs by coverage-pr-comment below. No external service needed.
+  coverage:
+    name: Coverage (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools-preview
+
+      - name: Generate lcov
+        run: cargo llvm-cov --lib --lcov --output-path lcov.info --ignore-filename-regex 'src/backend/windows/'
+
+      - name: Coverage summary
+        shell: bash
+        run: |
+          pct=$(awk -F: '/^LF:/{lf+=$2} /^LH:/{lh+=$2} END{if(lf>0) printf "%.1f%% (%d/%d lines hit)", 100*lh/lf, lh, lf; else print "n/a"}' lcov.info)
+          echo "## Code coverage (macOS): $pct" >> "$GITHUB_STEP_SUMMARY"
+          echo "macOS coverage: $pct"
+
+      - name: Upload lcov artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-macos
+          path: lcov.info
+          retention-days: 14
+
+  coverage-windows:
+    name: Coverage (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-llvm-cov
+        uses: taiki-e/install-action@cargo-llvm-cov
+
+      - name: Install llvm-tools
+        run: rustup component add llvm-tools-preview
+
+      - name: Generate lcov
+        shell: bash
+        run: cargo llvm-cov --lib --lcov --output-path lcov-windows.info --ignore-filename-regex 'src/backend/macos/'
+
+      - name: Coverage summary
+        shell: bash
+        run: |
+          pct=$(awk -F: '/^LF:/{lf+=$2} /^LH:/{lh+=$2} END{if(lf>0) printf "%.1f%% (%d/%d lines hit)", 100*lh/lf, lh, lf; else print "n/a"}' lcov-windows.info)
+          echo "## Code coverage (Windows): $pct" >> "$GITHUB_STEP_SUMMARY"
+          echo "Windows coverage: $pct"
+
+      - name: Upload lcov artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: lcov-windows
+          path: lcov-windows.info
+          retention-days: 14
+
+  # Comment the combined coverage on pull requests (updates the existing
+  # bot comment if present, so re-pushes don't spam). Push events only get
+  # the artifacts + step summaries above.
+  coverage-pr-comment:
+    name: Coverage PR comment
+    if: github.event_name == 'pull_request'
+    needs: [coverage, coverage-windows]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: cov
+          pattern: lcov-*
+
+      - name: Comment coverage on the PR
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          pct_of() {
+            awk -F: '/^LF:/{lf+=$2} /^LH:/{lh+=$2} END{if(lf>0) printf "%.1f%% (%d/%d lines)", 100*lh/lf, lh, lf; else print "n/a"}' "$1" 2>/dev/null || echo "n/a"
+          }
+          mac=$(pct_of cov/lcov-macos/lcov.info)
+          win=$(pct_of cov/lcov-windows/lcov-windows.info)
+          body="<!-- coverage-report -->
+          ## Code coverage
+          | Runner | Line coverage |
+          |---|---|
+          | macOS (macos-latest) | $mac |
+          | Windows (windows-latest) | $win |
+          Full lcov reports are attached as workflow artifacts (lcov-macos, lcov-windows)."
+          existing=$(gh pr view "$PR" --json comments --jq '.comments[] | select(.body | contains("<!-- coverage-report -->")) | .databaseId' | head -1)
+          if [ -n "$existing" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/pulls/comments/$existing" -f body="$body" --silent
+          else
+            gh pr comment "$PR" --body "$body"
+          fi

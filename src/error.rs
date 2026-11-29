@@ -16,17 +16,28 @@ pub enum Error {
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Error::Seize(msg)  => write!(f, "seize error: {}", msg),
+            Error::Seize(msg) => write!(f, "seize error: {}", msg),
             Error::Inject(msg) => write!(f, "inject error: {}", msg),
             Error::Config(msg) => write!(f, "config error: {}", msg),
-            Error::Io(e)       => write!(f, "io error: {}", e),
-            Error::Other(msg)  => write!(f, "{}", msg),
+            Error::Io(e) => write!(f, "io error: {}", e),
+            Error::Other(msg) => write!(f, "{}", msg),
+        }
+    }
+}
+
+impl std::error::Error for Error {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Error::Io(e) => Some(e),
+            _ => None,
         }
     }
 }
 
 impl From<std::io::Error> for Error {
-    fn from(e: std::io::Error) -> Self { Error::Io(e) }
+    fn from(e: std::io::Error) -> Self {
+        Error::Io(e)
+    }
 }
 
 #[cfg(test)]
@@ -57,5 +68,23 @@ mod tests {
         let io = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "nope");
         let e: Error = io.into();
         assert!(matches!(e, Error::Io(_)));
+    }
+
+    #[test]
+    fn error_source_returns_io_inner() {
+        use std::error::Error as _;
+        let io = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        let e = Error::Io(io);
+        let src = e.source().expect("Io variant must expose its source");
+        assert!(src.to_string().contains("gone"));
+    }
+
+    #[test]
+    fn error_source_none_for_string_variants() {
+        use std::error::Error as _;
+        assert!(Error::Seize("x".into()).source().is_none());
+        assert!(Error::Inject("x".into()).source().is_none());
+        assert!(Error::Config("x".into()).source().is_none());
+        assert!(Error::Other("x".into()).source().is_none());
     }
 }

@@ -1,0 +1,99 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "🔧 Setup: configure (genera Makefile)",
+      "type": "shell",
+      "command": "./configure",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🔨 Build: debug",
+      "type": "shell",
+      "command": "cargo build",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "🔨 Build: release",
+      "type": "shell",
+      "command": "cargo build --release",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "build" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🧪 Test: tutti",
+      "type": "shell",
+      "command": "cargo test",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    },
+    {
+      "label": "🧪 Test: filtro",
+      "type": "shell",
+      "command": "cargo test -- \"${input:testFilter}\"",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "test" },
+      "problemMatcher": []
+    },
+    {
+      "label": "📊 Coverage: llvm-cov",
+      "type": "shell",
+      "command": "cargo llvm-cov --lib --lcov --output-path lcov.info --ignore-filename-regex 'src/backend/(macos|windows)/'",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🚀 Dist: make dist (solo macOS)",
+      "type": "shell",
+      "command": "make dist",
+      "windows": {
+        "command": "echo 'make dist è solo macOS — usa scripts/build.ps1'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🖥️ GUI: make gui (solo macOS)",
+      "type": "shell",
+      "command": "make gui",
+      "windows": {
+        "command": "echo 'make gui è solo macOS — la GUI nativa è macOS-only'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🎛️ Agent (dev)",
+      "type": "shell",
+      "command": "cargo run --bin hagibis-agent",
+      "windows": {
+        "command": "echo 'su Windows hagibis-agent è uno stub — GUI nativa e named-pipe: prossima sessione (vedi README)'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "🛡️ Daemon (dev)",
+      "type": "shell",
+      "command": "echo 'Il daemon è root e non si avvia da VS Code. Ricetta (README — Developer fallback): cargo build --bin hagibis-daemon; sudo cp target/debug/hagibis-daemon /usr/local/libexec/; sudo mkdir -p /var/log/override-hub; sudo launchctl bootstrap system build/launchd/com.gabrielebaldassarre.override-hub.daemon.plist. Rimuovere: sudo launchctl bootout system/com.gabrielebaldassarre.override-hub.daemon'",
+      "windows": {
+        "command": "echo 'hagibis-daemon è solo macOS (LaunchDaemon di sistema)'"
+      },
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    }
+  ],
+  "inputs": [
+    {
+      "id": "testFilter",
+      "type": "promptString",
+      "description": "Filtro nome test (vuoto = tutti)",
+      "default": ""
+    }
+  ]
+}

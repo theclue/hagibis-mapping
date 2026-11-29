@@ -2,7 +2,7 @@
 #[derive(Debug, Clone)]
 pub struct FocusedApp {
     /// macOS: bundle identifier (`com.apple.Safari`)
-    /// Windows: executable basename (`chrome.exe`)
+    /// Windows: executable basename without extension (`chrome`)
     pub id: String,
     /// Human-readable display name.
     pub name: String,

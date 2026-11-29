@@ -1,0 +1,61 @@
+# Dependabot configuration.
+#
+# - dependency graph: enabled at repo level via the GitHub API
+#   (security_and_analysis.dependency_graph) — see docs; required for both
+#   version and security updates.
+# - version bumps: major + minor + patch for direct AND indirect deps
+#   (`allow: dependency-type: all`; no `ignore` on update-types, so major
+#   bumps are proposed too).
+# - security updates: repo-level "Dependabot security updates" (automated
+#   security fixes) enabled via API; Dependabot opens those PRs regardless of
+#   this schedule.
+# - grouping: all updates of an ecosystem are grouped into a single PR per
+#   ecosystem per run (`groups`), to keep the PR queue readable.
+# - automerge: .github/workflows/dependabot-automerge.yml puts dependabot PRs
+#   into auto-merge (squash); GitHub merges them only after the required
+#   status checks (CI testsuite) are green.
+
+version: 2
+
+updates:
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:00"
+      timezone: "Europe/Rome"
+    open-pull-requests-limit: 10
+    allow:
+      # direct + indirect dependencies; major, minor and patch bumps all
+      # allowed (default behaviour, spelled out explicitly).
+      - dependency-type: "all"
+    labels:
+      - "dependencies"
+      - "cargo"
+    rebase-strategy: "auto"
+    groups:
+      cargo-all:
+        # one grouped PR for all Cargo dependencies (Cargo.lock updates ride
+        # along in the same PR)
+        patterns:
+          - "*"
+
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      day: "monday"
+      time: "09:30"
+      timezone: "Europe/Rome"
+    open-pull-requests-limit: 5
+    allow:
+      - dependency-type: "all"
+    labels:
+      - "dependencies"
+      - "github-actions"
+    rebase-strategy: "auto"
+    groups:
+      github-actions-all:
+        patterns:
+          - "*"

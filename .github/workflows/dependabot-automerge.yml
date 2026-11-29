@@ -1,0 +1,30 @@
+# Automerge for Dependabot PRs — only after the testsuite is green.
+#
+# `gh pr merge --auto --squash` arms GitHub's native auto-merge on the PR:
+# the merge happens automatically once all required status checks pass
+# (the CI test matrix in ci.yml). If a check fails, the PR simply stays open
+# for review. Runs on pull_request_target so it works for fork PRs too, but
+# it never checks out or executes PR code — it only calls the REST API.
+name: Dependabot automerge
+
+permissions:
+  contents: write
+  pull-requests: write
+
+on:
+  pull_request_target:
+    types: [opened, synchronize, labeled]
+
+jobs:
+  automerge:
+    if: github.actor == 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Arm auto-merge (squash) on this PR
+        env:
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh pr merge "$PR_NUMBER" --auto --squash \
+            --body "Automated Dependabot bump — auto-merge armed; merges when the CI testsuite is green." \
+          || gh pr comment "$PR_NUMBER" --body "Could not arm auto-merge (auto-merge may be disabled on the repo or checks already failed) — needs manual review." 

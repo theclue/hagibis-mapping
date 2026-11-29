@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  Entitlements for the per-user agent (Contents/Helpers/hagibis-agent).
+
+  Deliberately EMPTY: the agent never touches USB/IOKit directly — every HID
+  seize happens in the root daemon — so the per-user process needs no
+  com.apple.security.device.usb (that key was wrong here and has been
+  removed). The root LaunchDaemon needs no entitlement for seize either
+  (root is exempt), so the daemon is signed without --entitlements.
+  Hardened runtime is applied via `codesign --options runtime`, which is a
+  signing option, not an entitlement.
+-->
+<plist version="1.0">
+<dict>
+</dict>
+</plist>
