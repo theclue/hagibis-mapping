@@ -100,9 +100,9 @@ fn is_safe_file(_file: &std::fs::File) -> bool {
 /// presumed active — callers SHOULD use built-in defaults and refuse to
 /// read/write the config file.
 ///
-/// On Windows the lock is a no-op: `File::open` on a directory fails there,
-/// which previously made the config permanently unreadable/unsavable. The
-/// single-instance lock is therefore absent on Windows (documented trade-off).
+/// On Windows the lock is a per-directory named mutex (see the `#[cfg(windows)]`
+/// variant below) — `File::open` on a directory fails there, so the unix
+/// flock cannot be used directly.
 #[cfg(unix)]
 fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -115,14 +115,52 @@ fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
     Ok(dir_file)
 }
 
-/// Windows: no-op lock — see the doc comment on the unix variant. The handle
-/// is held purely as a RAII guard; no locking semantics are implied.
-#[cfg(not(unix))]
-fn lock_config_dir(path: &Path) -> Result<std::fs::File, std::io::Error> {
-    // Open the parent directory only — never create the config file as a
-    // side effect of taking the lock.
+/// RAII guard for the Windows config-directory lock: a named mutex in the
+/// `Local\` namespace keyed by the config directory (FNV-1a of the path),
+/// mirroring the unix flock on the directory fd. Opening a directory with
+/// `read(true)` fails on Windows, so the lock must not go through
+/// `OpenOptions`.
+#[cfg(windows)]
+struct DirLock {
+    handle: crate::backend::windows::ffi::HANDLE,
+}
+
+#[cfg(windows)]
+impl Drop for DirLock {
+    fn drop(&mut self) {
+        if !self.handle.is_null() {
+            unsafe { crate::backend::windows::ffi::CloseHandle(self.handle) };
+            self.handle = std::ptr::null_mut();
+        }
+    }
+}
+
+/// Windows: per-directory named mutex — `ERROR_ALREADY_EXISTS` means another
+/// instance holds the lock for this config directory.
+#[cfg(windows)]
+fn lock_config_dir(path: &Path) -> Result<DirLock, std::io::Error> {
+    use crate::backend::windows::ffi;
     let dir = path.parent().unwrap_or(Path::new("."));
-    std::fs::OpenOptions::new().read(true).open(dir)
+    let mut h = 0xcbf29ce484222325u64;
+    for &b in dir.to_string_lossy().as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let name: Vec<u16> = format!("Local\\hagibis-override-hub-config-{:016x}\0", h)
+        .encode_utf16()
+        .collect();
+    let handle = unsafe { ffi::CreateMutexW(std::ptr::null_mut(), 0, name.as_ptr()) };
+    if handle.is_null() {
+        return Err(std::io::Error::last_os_error());
+    }
+    if unsafe { ffi::GetLastError() } == ffi::ERROR_ALREADY_EXISTS {
+        unsafe { ffi::CloseHandle(handle) };
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WouldBlock,
+            "another agent instance holds the lock",
+        ));
+    }
+    Ok(DirLock { handle })
 }
 
 /// Open the config file for reading.

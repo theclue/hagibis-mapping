@@ -177,7 +177,8 @@ unsafe fn try_enable_shutdown_privilege() -> bool {
     let mut token: ffi::HANDLE = std::ptr::null_mut();
     if unsafe {
         ffi::OpenProcessToken(
-            ffi::GetCurrentProcessToken(),
+            // GetCurrentProcess() pseudo-handle is what OpenProcessToken expects.
+            ffi::GetCurrentProcess(),
             ffi::TOKEN_ADJUST_PRIVILEGES | ffi::TOKEN_QUERY,
             &mut token,
         )

@@ -146,7 +146,7 @@ impl Injector for SendInputInjector {
                 }
                 match subtype {
                     11 => {
-                        if unsafe { ffi::SetSuspendState(0, 0, 0) } == 0 {
+                        if !unsafe { ffi::SetSuspendState(false, false, false) } {
                             return Err(Error::Inject(format!(
                                 "SetSuspendState failed (GetLastError={})",
                                 unsafe { ffi::GetLastError() }
