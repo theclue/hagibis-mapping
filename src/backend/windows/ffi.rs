@@ -570,11 +570,6 @@ pub struct TOKEN_PRIVILEGES {
     pub Privileges: [LUID_AND_ATTRIBUTES; 1],
 }
 
-#[cfg_attr(windows, link(name = "kernel32"))]
-unsafe extern "system" {
-    pub fn GetCurrentProcessToken() -> HANDLE;
-}
-
 #[cfg_attr(windows, link(name = "advapi32"))]
 unsafe extern "system" {
     pub fn OpenProcessToken(
